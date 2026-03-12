@@ -49,6 +49,7 @@ class MSHRStatus(params: InclusiveCacheParameters) extends InclusiveCacheBundle(
   val blockC = Bool()
   val nestC  = Bool()
   val is_hint = Bool()
+  val meta_prefetched = Bool() // for eviction counters: was the victim prefetched?
 }
 
 class NestedWriteback(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
@@ -173,6 +174,7 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   io.status.bits.blockC := !meta_valid
   io.status.bits.nestC  := meta_valid && (!w_rprobeackfirst || !w_pprobeackfirst || !w_grantfirst)
   io.status.bits.is_hint := request.opcode === Hint
+  io.status.bits.meta_prefetched := meta.prefetched
   // The w_grantfirst in nestC is necessary to deal with:
   //   acquire waiting for grant, inner release gets queued, outer probe -> inner probe -> deadlock
   // ... this is possible because the release+probe can be for same set, but different tag

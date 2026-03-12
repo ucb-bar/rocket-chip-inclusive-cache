@@ -183,6 +183,31 @@ class InclusiveCache(
       }}
     }
 
+    // Expose aggregated L2 performance counters (summed across all banks)
+    val l2PerfCounters = IO(Output(Vec(InclusiveCacheParameters.L2_NUM_COUNTERS, UInt(64.W))))
+    if (mods.size == 1) {
+      l2PerfCounters := mods.head.io.l2Counters
+    } else {
+      for (i <- 0 until InclusiveCacheParameters.L2_NUM_COUNTERS) {
+        l2PerfCounters(i) := mods.map(_.io.l2Counters(i)).reduce(_ +& _)
+      }
+    }
+
     def json = s"""{"banks":[${mods.map(_.json).mkString(",")}]}"""
   }
+}
+
+/** Mutable reference for cross-module L2 counter wiring.
+  * Stores a ModuleValue that provides L2 performance counters at the
+  * CoherenceManagerWrapper module level (direct child of subsystem).
+  * Set during WithInclusiveCache elaboration via InModuleBody,
+  * read by ChipyardSubsystemModuleImp to wire TMA counters to BoomTiles.
+  * Safe because Chisel elaboration is single-threaded.
+  */
+object InclusiveCachePerfCounterRef {
+  import org.chipsalliance.diplomacy.lazymodule.ModuleValue
+  private var _counters: Option[ModuleValue[Vec[UInt]]] = None
+  def setCounters(c: ModuleValue[Vec[UInt]]): Unit = { _counters = Some(c) }
+  def counters: Option[ModuleValue[Vec[UInt]]] = _counters
+  def clear(): Unit = { _counters = None }
 }
