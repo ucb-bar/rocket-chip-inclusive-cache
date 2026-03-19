@@ -55,6 +55,8 @@ class PrefetchCounterFinalPrint extends BlackBox with HasBlackBoxInline {
     // Stall counters
     val ctr_set_conflict_stall_cycles = Input(UInt(64.W))
     val ctr_bank_conflict_cycles      = Input(UInt(64.W))
+    // TMA L2 miss pending
+    val ctr_demand_miss_pending       = Input(UInt(64.W))
   })
   setInline("PrefetchCounterFinalPrint.sv",
     s"""|module PrefetchCounterFinalPrint(
@@ -74,7 +76,8 @@ class PrefetchCounterFinalPrint extends BlackBox with HasBlackBoxInline {
         |  input [63:0] ctr_mshr_occupancy_sum,
         |  input [63:0] ctr_mshr_full_cycles,
         |  input [63:0] ctr_set_conflict_stall_cycles,
-        |  input [63:0] ctr_bank_conflict_cycles
+        |  input [63:0] ctr_bank_conflict_cycles,
+        |  input [63:0] ctr_demand_miss_pending
         |);
         |`ifndef SYNTHESIS
         |  final begin
@@ -83,11 +86,12 @@ class PrefetchCounterFinalPrint extends BlackBox with HasBlackBoxInline {
         |      ctr_pf_hint_alloc_dir_miss, ctr_pf_hint_alloc_dir_hit,
         |      ctr_demand_alloc_dir_miss, ctr_demand_alloc_dir_hit_on_prefetched, ctr_demand_alloc_dir_hit_on_pf_brought,
         |      ctr_demand_queued_behind_prefetch);
-        |    $$display("L2_CACHE_FINAL demand_hit_regular=%0d secondary_misses=%0d evictions_dirty=%0d evictions_clean=%0d evictions_prefetched=%0d mshr_occupancy_sum=%0d mshr_full_cycles=%0d set_conflict_stall_cycles=%0d bank_conflict_cycles=%0d",
+        |    $$display("L2_CACHE_FINAL demand_hit_regular=%0d secondary_misses=%0d evictions_dirty=%0d evictions_clean=%0d evictions_prefetched=%0d mshr_occupancy_sum=%0d mshr_full_cycles=%0d set_conflict_stall_cycles=%0d bank_conflict_cycles=%0d demand_miss_pending=%0d",
         |      ctr_demand_alloc_dir_hit_regular, ctr_secondary_misses,
         |      ctr_evictions_dirty, ctr_evictions_clean, ctr_evictions_prefetched,
         |      ctr_mshr_occupancy_sum, ctr_mshr_full_cycles,
-        |      ctr_set_conflict_stall_cycles, ctr_bank_conflict_cycles);
+        |      ctr_set_conflict_stall_cycles, ctr_bank_conflict_cycles,
+        |      ctr_demand_miss_pending);
         |  end
         |`endif
         |endmodule
@@ -159,6 +163,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   val ctr_mshr_full_cycles                   = RegInit(0.U(64.W))
   val ctr_set_conflict_stall_cycles          = RegInit(0.U(64.W))
   val ctr_bank_conflict_cycles               = RegInit(0.U(64.W))
+  val ctr_demand_miss_pending                = RegInit(0.U(64.W))
 
   // Prefetch Hint requests accepted by SinkA (L2)
   when (sinkA.io.req.fire && sinkA.io.req.bits.opcode === Hint) {
@@ -493,6 +498,16 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     ctr_bank_conflict_cycles := ctr_bank_conflict_cycles + 1.U
   }
 
+  // L2 demand miss pending: any demand (non-hint) MSHR with an Acquire outstanding to outer
+  // memory (Acquire sent, first Grant beat not yet received). Excludes pre-acquire setup
+  // time (eviction, inner probes). Includes permission-upgrade Acquires (BRANCH→needT).
+  val demand_miss_pending = abc_mshrs.map(m =>
+    m.io.status.valid && !m.io.status.bits.is_hint && m.io.status.bits.waiting_on_grant
+  ).reduce(_ || _)
+  when (demand_miss_pending) {
+    ctr_demand_miss_pending := ctr_demand_miss_pending + 1.U
+  }
+
   // AutoCounter (PerfCounter) annotations for FireSim
   val evt_prefetch_req     = sinkA.io.req.fire && sinkA.io.req.bits.opcode === Hint
   val evt_prefetch_blocked = sinkA.io.req.valid && sinkA.io.req.bits.opcode === Hint && !sinkA.io.req.ready
@@ -594,6 +609,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   finalPrint.io.ctr_mshr_full_cycles                   := ctr_mshr_full_cycles
   finalPrint.io.ctr_set_conflict_stall_cycles          := ctr_set_conflict_stall_cycles
   finalPrint.io.ctr_bank_conflict_cycles               := ctr_bank_conflict_cycles
+  finalPrint.io.ctr_demand_miss_pending                := ctr_demand_miss_pending
 
   // Wire L2 counter output Vec for TMA integration
   // Order must match InclusiveCacheParameters.L2_NUM_COUNTERS and tma_counters.h
@@ -614,7 +630,8 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     ctr_mshr_occupancy_sum,                // 13: l2_mshr_occupancy_sum
     ctr_mshr_full_cycles,                  // 14: l2_mshr_full_cycles
     ctr_set_conflict_stall_cycles,         // 15: l2_set_conflict_stall_cycles
-    ctr_bank_conflict_cycles               // 16: l2_bank_conflict_cycles
+    ctr_bank_conflict_cycles,              // 16: l2_bank_conflict_cycles
+    ctr_demand_miss_pending                // 17: l2_demand_miss_pending
   ))
 
   def json: String = s"""{"addresses":[${addresses}],${simple},"directory":${directory.json},"subbanks":${bankedStore.json}}"""
