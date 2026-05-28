@@ -26,78 +26,6 @@ import freechips.rocketchip.util._
 import chisel3.experimental.dataview._
 import midas.targetutils.PerfCounter
 
-// Print L2 counters once at end-of-sim (RTL sim).
-class PrefetchCounterFinalPrint extends BlackBox with HasBlackBoxInline {
-  val io = IO(new Bundle {
-    // Prefetch (Hint) request-level counters (sinkA)
-    val ctr_pf_hint_req_accepted       = Input(UInt(64.W))
-    val ctr_pf_hint_req_blocked_cycles = Input(UInt(64.W))
-    // Prefetch (Hint) allocation outcomes (only when a Hint allocates a fresh MSHR)
-    val ctr_pf_hint_alloc_dir_miss     = Input(UInt(64.W))
-    val ctr_pf_hint_alloc_dir_hit      = Input(UInt(64.W))
-    // Demand outcomes (only when a demand allocates a fresh MSHR)
-    val ctr_demand_alloc_dir_miss               = Input(UInt(64.W))
-    val ctr_demand_alloc_dir_hit_on_prefetched  = Input(UInt(64.W))
-    val ctr_demand_alloc_dir_hit_on_pf_brought  = Input(UInt(64.W))
-    // Late prefetch (demand queues behind in-flight Hint MSHR)
-    val ctr_demand_queued_behind_prefetch = Input(UInt(64.W))
-    // Demand hit on non-prefetched line
-    val ctr_demand_alloc_dir_hit_regular = Input(UInt(64.W))
-    // Secondary misses (queued behind existing MSHR)
-    val ctr_secondary_misses = Input(UInt(64.W))
-    // Eviction counters
-    val ctr_evictions_dirty      = Input(UInt(64.W))
-    val ctr_evictions_clean      = Input(UInt(64.W))
-    val ctr_evictions_prefetched = Input(UInt(64.W))
-    // MSHR utilization
-    val ctr_mshr_occupancy_sum = Input(UInt(64.W))
-    val ctr_mshr_full_cycles   = Input(UInt(64.W))
-    // Stall counters
-    val ctr_set_conflict_stall_cycles = Input(UInt(64.W))
-    val ctr_bank_conflict_cycles      = Input(UInt(64.W))
-    // TMA L2 miss pending
-    val ctr_demand_miss_pending       = Input(UInt(64.W))
-  })
-  setInline("PrefetchCounterFinalPrint.sv",
-    s"""|module PrefetchCounterFinalPrint(
-        |  input [63:0] ctr_pf_hint_req_accepted,
-        |  input [63:0] ctr_pf_hint_req_blocked_cycles,
-        |  input [63:0] ctr_pf_hint_alloc_dir_miss,
-        |  input [63:0] ctr_pf_hint_alloc_dir_hit,
-        |  input [63:0] ctr_demand_alloc_dir_miss,
-        |  input [63:0] ctr_demand_alloc_dir_hit_on_prefetched,
-        |  input [63:0] ctr_demand_alloc_dir_hit_on_pf_brought,
-        |  input [63:0] ctr_demand_queued_behind_prefetch,
-        |  input [63:0] ctr_demand_alloc_dir_hit_regular,
-        |  input [63:0] ctr_secondary_misses,
-        |  input [63:0] ctr_evictions_dirty,
-        |  input [63:0] ctr_evictions_clean,
-        |  input [63:0] ctr_evictions_prefetched,
-        |  input [63:0] ctr_mshr_occupancy_sum,
-        |  input [63:0] ctr_mshr_full_cycles,
-        |  input [63:0] ctr_set_conflict_stall_cycles,
-        |  input [63:0] ctr_bank_conflict_cycles,
-        |  input [63:0] ctr_demand_miss_pending
-        |);
-        |`ifndef SYNTHESIS
-        |  final begin
-        |    $$display("L2_PREFETCH_FINAL pf_hint_req_accepted=%0d pf_hint_req_blocked_cycles=%0d pf_hint_alloc_dir_miss=%0d pf_hint_alloc_dir_hit=%0d demand_alloc_dir_miss=%0d demand_alloc_dir_hit_on_prefetched=%0d demand_alloc_dir_hit_on_pf_brought=%0d demand_queued_behind_prefetch=%0d",
-        |      ctr_pf_hint_req_accepted, ctr_pf_hint_req_blocked_cycles,
-        |      ctr_pf_hint_alloc_dir_miss, ctr_pf_hint_alloc_dir_hit,
-        |      ctr_demand_alloc_dir_miss, ctr_demand_alloc_dir_hit_on_prefetched, ctr_demand_alloc_dir_hit_on_pf_brought,
-        |      ctr_demand_queued_behind_prefetch);
-        |    $$display("L2_CACHE_FINAL demand_hit_regular=%0d secondary_misses=%0d evictions_dirty=%0d evictions_clean=%0d evictions_prefetched=%0d mshr_occupancy_sum=%0d mshr_full_cycles=%0d set_conflict_stall_cycles=%0d bank_conflict_cycles=%0d demand_miss_pending=%0d",
-        |      ctr_demand_alloc_dir_hit_regular, ctr_secondary_misses,
-        |      ctr_evictions_dirty, ctr_evictions_clean, ctr_evictions_prefetched,
-        |      ctr_mshr_occupancy_sum, ctr_mshr_full_cycles,
-        |      ctr_set_conflict_stall_cycles, ctr_bank_conflict_cycles,
-        |      ctr_demand_miss_pending);
-        |  end
-        |`endif
-        |endmodule
-        |""".stripMargin)
-}
-
 class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Module
 {
   val io = IO(new Bundle {
@@ -109,7 +37,6 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     // Control port
     val req = Flipped(Decoupled(new SinkXRequest(params)))
     val resp = Decoupled(new SourceXRequest(params))
-    val trigger = Input(Bool()) // for testing: trigger to print prefetch counters
     // L2 performance counter output for TMA integration
     val l2Counters = Output(Vec(InclusiveCacheParameters.L2_NUM_COUNTERS, UInt(64.W)))
   })
@@ -584,32 +511,6 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   private def setBits = params.addressMapping.drop(params.offsetBits).take(params.setBits).mkString(",")
   private def tagBits = params.addressMapping.drop(params.offsetBits + params.setBits).take(params.tagBits).mkString(",")
   private def simple = s""""reset":"${reset.pathName}","tagBits":[${tagBits}],"setBits":[${setBits}],"blockBytes":${params.cache.blockBytes},"ways":${params.cache.ways}"""
-
-  when (io.trigger) {
-    printf(p"L2_PREFETCH_TRIG prefetch_req=${ctr_pf_hint_req_accepted} prefetch_miss=${ctr_pf_hint_alloc_dir_miss} prefetch_hit=${ctr_pf_hint_alloc_dir_hit} prefetch_blocked=${ctr_pf_hint_req_blocked_cycles} demand_hit_pf=${ctr_demand_alloc_dir_hit_on_prefetched} late_pf=${ctr_demand_queued_behind_prefetch} demand_miss=${ctr_demand_alloc_dir_miss} demand_hit_pf_useful=${ctr_demand_alloc_dir_hit_on_pf_brought}\n")
-    printf(p"L2_CACHE_TRIG demand_hit_regular=${ctr_demand_alloc_dir_hit_regular} secondary_misses=${ctr_secondary_misses} evict_dirty=${ctr_evictions_dirty} evict_clean=${ctr_evictions_clean} evict_pf=${ctr_evictions_prefetched} mshr_occ_sum=${ctr_mshr_occupancy_sum} mshr_full=${ctr_mshr_full_cycles} set_conflict=${ctr_set_conflict_stall_cycles} bank_conflict=${ctr_bank_conflict_cycles}\n")
-  }
-
-  // Print prefetch counters at end of simulation via Verilog final block
-  val finalPrint = Module(new PrefetchCounterFinalPrint)
-  finalPrint.io.ctr_pf_hint_req_accepted       := ctr_pf_hint_req_accepted
-  finalPrint.io.ctr_pf_hint_req_blocked_cycles := ctr_pf_hint_req_blocked_cycles
-  finalPrint.io.ctr_pf_hint_alloc_dir_miss     := ctr_pf_hint_alloc_dir_miss
-  finalPrint.io.ctr_pf_hint_alloc_dir_hit      := ctr_pf_hint_alloc_dir_hit
-  finalPrint.io.ctr_demand_alloc_dir_miss              := ctr_demand_alloc_dir_miss
-  finalPrint.io.ctr_demand_alloc_dir_hit_on_prefetched := ctr_demand_alloc_dir_hit_on_prefetched
-  finalPrint.io.ctr_demand_alloc_dir_hit_on_pf_brought := ctr_demand_alloc_dir_hit_on_pf_brought
-  finalPrint.io.ctr_demand_queued_behind_prefetch      := ctr_demand_queued_behind_prefetch
-  finalPrint.io.ctr_demand_alloc_dir_hit_regular       := ctr_demand_alloc_dir_hit_regular
-  finalPrint.io.ctr_secondary_misses                   := ctr_secondary_misses
-  finalPrint.io.ctr_evictions_dirty                    := ctr_evictions_dirty
-  finalPrint.io.ctr_evictions_clean                    := ctr_evictions_clean
-  finalPrint.io.ctr_evictions_prefetched               := ctr_evictions_prefetched
-  finalPrint.io.ctr_mshr_occupancy_sum                 := ctr_mshr_occupancy_sum
-  finalPrint.io.ctr_mshr_full_cycles                   := ctr_mshr_full_cycles
-  finalPrint.io.ctr_set_conflict_stall_cycles          := ctr_set_conflict_stall_cycles
-  finalPrint.io.ctr_bank_conflict_cycles               := ctr_bank_conflict_cycles
-  finalPrint.io.ctr_demand_miss_pending                := ctr_demand_miss_pending
 
   // Wire L2 counter output Vec for TMA integration
   // Order must match InclusiveCacheParameters.L2_NUM_COUNTERS and tma_counters.h
