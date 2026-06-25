@@ -17,6 +17,7 @@
 
 package freechips.rocketchip.subsystem
 
+import chisel3._
 import org.chipsalliance.cde.config._
 import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.tile._
@@ -105,6 +106,16 @@ class WithInclusiveCache(
         innerBuf = bufInnerInterior,
         outerBuf = bufOuterInterior),
       l2Ctrl))
+
+    // Expose L2 performance counters at the CoherenceManagerWrapper level
+    // via InModuleBody so they're accessible from ChipyardSubsystemModuleImp
+    val l2CountersAtWrapper = InModuleBody {
+      val counters = IO(Output(Vec(InclusiveCacheParameters.L2_NUM_COUNTERS, UInt(64.W))))
+      counters.suggestName("l2_perf_counters")
+      counters := l2.module.l2PerfCounters
+      counters
+    }
+    InclusiveCachePerfCounterRef.setCounters(l2CountersAtWrapper)
 
     def skipMMIO(x: TLClientParameters) = {
       val dcacheMMIO =

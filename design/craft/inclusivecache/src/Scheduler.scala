@@ -21,8 +21,10 @@ import chisel3._
 import chisel3.util._
 import freechips.rocketchip.diplomacy.AddressSet
 import freechips.rocketchip.tilelink._
+import freechips.rocketchip.tilelink.TLMessages._
 import freechips.rocketchip.util._
 import chisel3.experimental.dataview._
+import midas.targetutils.PerfCounter
 
 class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Module
 {
@@ -35,6 +37,8 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     // Control port
     val req = Flipped(Decoupled(new SinkXRequest(params)))
     val resp = Decoupled(new SourceXRequest(params))
+    // L2 performance counter output for TMA integration
+    val l2Counters = Output(Vec(InclusiveCacheParameters.L2_NUM_COUNTERS, UInt(64.W)))
   })
 
   val sourceA = Module(new SourceA(params))
@@ -64,6 +68,39 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   sinkX.io.x <> io.req
 
   io.out.b.ready := true.B // disconnected
+
+  // Prefetch/demand performance counters (naming convention: domain_action_condition)
+  // NOTE: allocation-scoped counters only increment when a request ALLOCATES a fresh MSHR
+  // (requests that queue behind an existing same-set MSHR are not counted there).
+  val ctr_pf_hint_req_accepted       = RegInit(0.U(64.W))
+  val ctr_pf_hint_req_blocked_cycles = RegInit(0.U(64.W))
+  val ctr_pf_hint_alloc_dir_miss     = RegInit(0.U(64.W))
+  val ctr_pf_hint_alloc_dir_hit      = RegInit(0.U(64.W))
+  val ctr_demand_alloc_dir_miss              = RegInit(0.U(64.W))
+  val ctr_demand_alloc_dir_hit_on_prefetched = RegInit(0.U(64.W))
+  val ctr_demand_alloc_dir_hit_on_pf_brought = RegInit(0.U(64.W))
+  val ctr_demand_queued_behind_prefetch      = RegInit(0.U(64.W))
+  // New counters: demand hit regular, secondary misses, eviction, MSHR utilization, stalls
+  val ctr_demand_alloc_dir_hit_regular       = RegInit(0.U(64.W))
+  val ctr_secondary_misses                   = RegInit(0.U(64.W))
+  val ctr_evictions_dirty                    = RegInit(0.U(64.W))
+  val ctr_evictions_clean                    = RegInit(0.U(64.W))
+  val ctr_evictions_prefetched               = RegInit(0.U(64.W))
+  val ctr_mshr_occupancy_sum                 = RegInit(0.U(64.W))
+  val ctr_mshr_full_cycles                   = RegInit(0.U(64.W))
+  val ctr_set_conflict_stall_cycles          = RegInit(0.U(64.W))
+  val ctr_bank_conflict_cycles               = RegInit(0.U(64.W))
+  val ctr_demand_miss_pending                = RegInit(0.U(64.W))
+
+  // Prefetch Hint requests accepted by SinkA (L2)
+  when (sinkA.io.req.fire && sinkA.io.req.bits.opcode === Hint) {
+    ctr_pf_hint_req_accepted := ctr_pf_hint_req_accepted + 1.U
+  }
+
+  // Prefetch Hint backpressure cycles (Hint valid but not ready)
+  when (sinkA.io.req.valid && sinkA.io.req.bits.opcode === Hint && !sinkA.io.req.ready) {
+    ctr_pf_hint_req_blocked_cycles := ctr_pf_hint_req_blocked_cycles + 1.U
+  }
 
   val directory = Module(new Directory(params))
   val bankedStore = Module(new BankedStore(params))
@@ -201,6 +238,18 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     Mux(lowerMatches(params.mshrs-2), 1.U << (params.mshrs-2),
     lowerMatches))
 
+  // Late prefetch — demand request queues behind in-flight prefetch MSHR
+  val matched_mshr_is_hint = Mux1H(lowerMatches1, mshrs.map(_.io.status.bits.is_hint))
+  when (request.valid && request.ready && queue && request.bits.prio(0) &&
+        request.bits.opcode =/= Hint && matched_mshr_is_hint) {
+    ctr_demand_queued_behind_prefetch := ctr_demand_queued_behind_prefetch + 1.U
+  }
+
+  // Secondary miss — any request queued behind an existing same-set MSHR
+  when (request.valid && request.ready && queue) {
+    ctr_secondary_misses := ctr_secondary_misses + 1.U
+  }
+
   // If this goes to the scheduled MSHR, it may need to be bypassed
   // Alternatively, the MSHR may be refilled from a request queued in the ListBuffer
   val selected_requests = Cat(mshr_selectOH, mshr_selectOH, mshr_selectOH) & requests.io.valid
@@ -310,6 +359,120 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     m.io.directory.bits := directory.io.result.bits
   }
 
+  // Using directory result
+  val alloc_is_hint   = params.dirReg(RegNext(alloc_uses_directory && request.bits.opcode === Hint && request.bits.prio(0)))
+  val alloc_is_demand = params.dirReg(RegNext(alloc_uses_directory && request.bits.opcode =/= Hint && request.bits.prio(0) && !request.bits.control.flush && !request.bits.control.invalidate))
+
+  // Prefetch miss (Hint allocated MSHR, directory says miss: prefetching data not in L2)
+  when (alloc_is_hint && directory.io.result.valid && !directory.io.result.bits.hit) {
+    ctr_pf_hint_alloc_dir_miss := ctr_pf_hint_alloc_dir_miss + 1.U
+  }
+  // Prefetch hit (Hint allocated MSHR, directory says hit: data already in L2)
+  when (alloc_is_hint && directory.io.result.valid && directory.io.result.bits.hit) {
+    ctr_pf_hint_alloc_dir_hit := ctr_pf_hint_alloc_dir_hit + 1.U
+  }
+  // Demand hit on prefetched line (line marked prefetched in directory)
+  when (alloc_is_demand && directory.io.result.valid && directory.io.result.bits.hit && directory.io.result.bits.prefetched) {
+    ctr_demand_alloc_dir_hit_on_prefetched := ctr_demand_alloc_dir_hit_on_prefetched + 1.U
+  }
+  // Demand miss (demand allocates MSHR, directory miss)
+  when (alloc_is_demand && directory.io.result.valid && !directory.io.result.bits.hit) {
+    ctr_demand_alloc_dir_miss := ctr_demand_alloc_dir_miss + 1.U
+  }
+  // Demand hit on line that a prefetch actually brought in (the prefetch itself missed)
+  when (alloc_is_demand && directory.io.result.valid && directory.io.result.bits.hit && directory.io.result.bits.prefetch_brought) {
+    ctr_demand_alloc_dir_hit_on_pf_brought := ctr_demand_alloc_dir_hit_on_pf_brought + 1.U
+  }
+  // Demand hit on non-prefetched line (regular cache hit)
+  when (alloc_is_demand && directory.io.result.valid && directory.io.result.bits.hit && !directory.io.result.bits.prefetched) {
+    ctr_demand_alloc_dir_hit_regular := ctr_demand_alloc_dir_hit_regular + 1.U
+  }
+
+  // Eviction counters: detect when a Release (not ProbeAck) fires on the schedule
+  // Release opcodes have bit 1 set (Release=6=0b110, ReleaseData=7=0b111)
+  val evt_eviction = mshr_request.orR && schedule.c.valid && schedule.c.bits.opcode(1)
+  val selected_meta_prefetched = Mux1H(mshr_selectOH, mshrs.map(_.io.status.bits.meta_prefetched))
+  when (evt_eviction && schedule.c.bits.dirty) {
+    ctr_evictions_dirty := ctr_evictions_dirty + 1.U
+  }
+  when (evt_eviction && !schedule.c.bits.dirty) {
+    ctr_evictions_clean := ctr_evictions_clean + 1.U
+  }
+  when (evt_eviction && selected_meta_prefetched) {
+    ctr_evictions_prefetched := ctr_evictions_prefetched + 1.U
+  }
+
+  // MSHR utilization: occupancy sum and full cycles (abc MSHRs only)
+  val abc_mshr_valid = abc_mshrs.map(_.io.status.valid)
+  ctr_mshr_occupancy_sum := ctr_mshr_occupancy_sum + PopCount(abc_mshr_valid)
+  when (abc_mshr_valid.reduce(_ && _)) {
+    ctr_mshr_full_cycles := ctr_mshr_full_cycles + 1.U
+  }
+
+  // Set conflict stall cycles: any ABC MSHR stalled due to BC/C pre-emption
+  when (stall_abc.reduce(_ || _)) {
+    ctr_set_conflict_stall_cycles := ctr_set_conflict_stall_cycles + 1.U
+  }
+
+  // Bank conflict cycles: any BankedStore port valid but blocked by higher priority
+  val evt_bank_conflict =
+    (bankedStore.io.sinkC_adr.valid && !bankedStore.io.sinkC_adr.ready) ||
+    (bankedStore.io.sinkD_adr.valid && !bankedStore.io.sinkD_adr.ready) ||
+    (bankedStore.io.sourceC_adr.valid && !bankedStore.io.sourceC_adr.ready) ||
+    (bankedStore.io.sourceD_radr.valid && !bankedStore.io.sourceD_radr.ready) ||
+    (bankedStore.io.sourceD_wadr.valid && !bankedStore.io.sourceD_wadr.ready)
+  when (evt_bank_conflict) {
+    ctr_bank_conflict_cycles := ctr_bank_conflict_cycles + 1.U
+  }
+
+  // L2 demand miss pending: any demand (non-hint) MSHR with an Acquire outstanding to outer
+  // memory (Acquire sent, first Grant beat not yet received). Excludes pre-acquire setup
+  // time (eviction, inner probes). Includes permission-upgrade Acquires (BRANCH→needT).
+  val demand_miss_pending = abc_mshrs.map(m =>
+    m.io.status.valid && !m.io.status.bits.is_hint && m.io.status.bits.waiting_on_grant
+  ).reduce(_ || _)
+  when (demand_miss_pending) {
+    ctr_demand_miss_pending := ctr_demand_miss_pending + 1.U
+  }
+
+  // AutoCounter (PerfCounter) annotations for FireSim
+  val evt_prefetch_req     = sinkA.io.req.fire && sinkA.io.req.bits.opcode === Hint
+  val evt_prefetch_blocked = sinkA.io.req.valid && sinkA.io.req.bits.opcode === Hint && !sinkA.io.req.ready
+  val evt_prefetch_miss    = alloc_is_hint && directory.io.result.valid && !directory.io.result.bits.hit
+  val evt_prefetch_hit     = alloc_is_hint && directory.io.result.valid && directory.io.result.bits.hit
+  val evt_demand_hit_pf    = alloc_is_demand && directory.io.result.valid && directory.io.result.bits.hit && directory.io.result.bits.prefetched
+  val evt_demand_miss      = alloc_is_demand && directory.io.result.valid && !directory.io.result.bits.hit
+  val evt_demand_hit_pf_useful = alloc_is_demand && directory.io.result.valid && directory.io.result.bits.hit && directory.io.result.bits.prefetch_brought
+  val evt_late_prefetch    = request.valid && request.ready && queue && request.bits.prio(0) && request.bits.opcode =/= Hint && matched_mshr_is_hint
+
+  PerfCounter(evt_prefetch_req,         "l2_pf_hint_req_accepted",       "L2 prefetch Hint requests accepted (SinkA)")
+  PerfCounter(evt_prefetch_blocked,     "l2_pf_hint_req_blocked_cycles", "L2 prefetch Hint backpressure cycles (valid && !ready)")
+  PerfCounter(evt_prefetch_miss,        "l2_pf_hint_alloc_dir_miss",     "L2 prefetch Hint alloc + directory miss (brings new line)")
+  PerfCounter(evt_prefetch_hit,         "l2_pf_hint_alloc_dir_hit",      "L2 prefetch Hint alloc + directory hit (line already present)")
+  PerfCounter(evt_demand_miss,          "l2_demand_alloc_dir_miss",      "L2 demand alloc + directory miss")
+  PerfCounter(evt_demand_hit_pf,        "l2_demand_alloc_dir_hit_on_prefetched", "L2 demand alloc + directory hit on prefetched line")
+  PerfCounter(evt_demand_hit_pf_useful, "l2_demand_alloc_dir_hit_on_pf_brought", "L2 demand alloc + directory hit on line prefetch brought")
+  PerfCounter(evt_late_prefetch,        "l2_demand_queued_behind_prefetch",      "L2 demand queued behind in-flight prefetch (same-set MSHR)")
+
+  // PerfCounter annotations for new counters
+  val evt_demand_hit_regular_pc = alloc_is_demand && directory.io.result.valid && directory.io.result.bits.hit && !directory.io.result.bits.prefetched
+  val evt_secondary_miss_pc = request.valid && request.ready && queue
+  val evt_evict_dirty_pc = evt_eviction && schedule.c.bits.dirty
+  val evt_evict_clean_pc = evt_eviction && !schedule.c.bits.dirty
+  val evt_evict_prefetched_pc = evt_eviction && selected_meta_prefetched
+  val evt_mshr_full_pc = abc_mshr_valid.reduce(_ && _)
+  val evt_set_conflict_stall_pc = stall_abc.reduce(_ || _)
+
+  PerfCounter(evt_demand_hit_regular_pc,   "l2_demand_alloc_dir_hit_regular",   "L2 demand alloc + directory hit on non-prefetched line")
+  PerfCounter(evt_secondary_miss_pc,       "l2_secondary_misses",               "L2 request queued behind existing same-set MSHR")
+  PerfCounter(evt_evict_dirty_pc,          "l2_evictions_dirty",                "L2 dirty evictions (writeback to memory)")
+  PerfCounter(evt_evict_clean_pc,          "l2_evictions_clean",                "L2 clean evictions (silent drop)")
+  PerfCounter(evt_evict_prefetched_pc,     "l2_evictions_prefetched",           "L2 evictions of lines with prefetched flag still set")
+  // Note: mshr_occupancy_sum is an accumulator (not a boolean event), tracked only via register counter
+  PerfCounter(evt_mshr_full_pc,            "l2_mshr_full_cycles",               "L2 cycles where all ABC MSHRs are occupied")
+  PerfCounter(evt_set_conflict_stall_pc,   "l2_set_conflict_stall_cycles",      "L2 cycles where ABC MSHR stalled by BC/C set conflict")
+  PerfCounter(evt_bank_conflict,           "l2_bank_conflict_cycles",           "L2 cycles where BankedStore port blocked by higher priority")
+
   // MSHR response meta-data fetch
   sinkC.io.way :=
     Mux(bc_mshr.io.status.valid && bc_mshr.io.status.bits.set === sinkC.io.set,
@@ -348,5 +511,29 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   private def setBits = params.addressMapping.drop(params.offsetBits).take(params.setBits).mkString(",")
   private def tagBits = params.addressMapping.drop(params.offsetBits + params.setBits).take(params.tagBits).mkString(",")
   private def simple = s""""reset":"${reset.pathName}","tagBits":[${tagBits}],"setBits":[${setBits}],"blockBytes":${params.cache.blockBytes},"ways":${params.cache.ways}"""
+
+  // Wire L2 counter output Vec for TMA integration
+  // Order must match InclusiveCacheParameters.L2_NUM_COUNTERS and tma_counters.h
+  io.l2Counters := VecInit(Seq(
+    ctr_pf_hint_req_accepted,              //  0: l2_pf_hint_req_accepted
+    ctr_pf_hint_req_blocked_cycles,        //  1: l2_pf_hint_req_blocked_cycles
+    ctr_pf_hint_alloc_dir_miss,            //  2: l2_pf_hint_alloc_dir_miss
+    ctr_pf_hint_alloc_dir_hit,             //  3: l2_pf_hint_alloc_dir_hit
+    ctr_demand_alloc_dir_miss,             //  4: l2_demand_alloc_dir_miss
+    ctr_demand_alloc_dir_hit_on_prefetched,//  5: l2_demand_alloc_dir_hit_on_prefetched
+    ctr_demand_alloc_dir_hit_on_pf_brought,//  6: l2_demand_alloc_dir_hit_on_pf_brought
+    ctr_demand_queued_behind_prefetch,     //  7: l2_demand_queued_behind_prefetch
+    ctr_demand_alloc_dir_hit_regular,      //  8: l2_demand_alloc_dir_hit_regular
+    ctr_secondary_misses,                  //  9: l2_secondary_misses
+    ctr_evictions_dirty,                   // 10: l2_evictions_dirty
+    ctr_evictions_clean,                   // 11: l2_evictions_clean
+    ctr_evictions_prefetched,              // 12: l2_evictions_prefetched
+    ctr_mshr_occupancy_sum,                // 13: l2_mshr_occupancy_sum
+    ctr_mshr_full_cycles,                  // 14: l2_mshr_full_cycles
+    ctr_set_conflict_stall_cycles,         // 15: l2_set_conflict_stall_cycles
+    ctr_bank_conflict_cycles,              // 16: l2_bank_conflict_cycles
+    ctr_demand_miss_pending                // 17: l2_demand_miss_pending
+  ))
+
   def json: String = s"""{"addresses":[${addresses}],${simple},"directory":${directory.json},"subbanks":${bankedStore.json}}"""
 }

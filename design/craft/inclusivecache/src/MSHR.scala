@@ -48,6 +48,9 @@ class MSHRStatus(params: InclusiveCacheParameters) extends InclusiveCacheBundle(
   val nestB  = Bool()
   val blockC = Bool()
   val nestC  = Bool()
+  val is_hint = Bool()
+  val meta_prefetched = Bool() // for eviction counters: was the victim prefetched?
+  val waiting_on_grant = Bool() // TMA: Acquire sent to outer memory, first Grant beat not yet received
 }
 
 class NestedWriteback(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
@@ -171,6 +174,13 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   // own inner probes. Thus every probe wakes exactly one MSHR.
   io.status.bits.blockC := !meta_valid
   io.status.bits.nestC  := meta_valid && (!w_rprobeackfirst || !w_pprobeackfirst || !w_grantfirst)
+  io.status.bits.is_hint := request.opcode === Hint
+  io.status.bits.meta_prefetched := meta.prefetched
+  // TMA: true only when the outer Acquire has actually been sent (s_acquire done)
+  // AND we have not yet received the first Grant beat (!w_grantfirst).
+  // Excludes pre-acquire setup time (eviction, inner probes).
+  // Includes permission-upgrade Acquires (BRANCH→needT), not just true misses.
+  io.status.bits.waiting_on_grant := !w_grantfirst && s_acquire
   // The w_grantfirst in nestC is necessary to deal with:
   //   acquire waiting for grant, inner release gets queued, outer probe -> inner probe -> deadlock
   // ... this is possible because the release+probe can be for same set, but different tag
@@ -214,6 +224,8 @@ class MSHR(params: InclusiveCacheParameters) extends Module
 
   // Resulting meta-data
   val final_meta_writeback = WireInit(meta)
+  final_meta_writeback.prefetched := false.B
+  final_meta_writeback.prefetch_brought := false.B
 
   val req_clientBit = params.clientBit(request.source)
   val req_needT = needT(request.opcode, request.param)
@@ -247,6 +259,8 @@ class MSHR(params: InclusiveCacheParameters) extends Module
                                     Mux(req_acquire, req_clientBit, 0.U)
     final_meta_writeback.tag := request.tag
     final_meta_writeback.hit := true.B
+    final_meta_writeback.prefetched := (request.opcode === Hint)
+    final_meta_writeback.prefetch_brought := (request.opcode === Hint && !meta.hit)
   }
 
   when (bad_grant) {
@@ -271,6 +285,8 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   invalid.state   := INVALID
   invalid.clients := 0.U
   invalid.tag     := 0.U
+  invalid.prefetched := false.B
+  invalid.prefetch_brought := false.B
 
   // Just because a client says BtoT, by the time we process the request he may be N.
   // Therefore, we must consult our own meta-data state to confirm he owns the line still.
