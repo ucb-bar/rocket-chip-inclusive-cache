@@ -36,6 +36,8 @@ class ScheduleRequest(params: InclusiveCacheParameters) extends InclusiveCacheBu
   val e = Valid(new SourceERequest(params))
   val x = Valid(new SourceXRequest(params))
   val dir = Valid(new DirectoryWrite(params))
+  val dirNewLine = Bool() // perf only: dir write invalidates the slot or installs a different line
+  val dirOldTag  = UInt(params.tagBits.W) // perf only: tag of the line in the slot before this write
   val reload = Bool() // get next request via allocate (if any)
 }
 
@@ -325,6 +327,8 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   io.schedule.bits.dir.bits.set   := request.set
   io.schedule.bits.dir.bits.way   := meta.way
   io.schedule.bits.dir.bits.data  := Mux(!s_release, invalid, WireInit(new DirectoryEntry(params), init = final_meta_writeback))
+  io.schedule.bits.dirNewLine     := !s_release || !meta.hit
+  io.schedule.bits.dirOldTag      := meta.tag
 
   // Coverage of state transitions
   def cacheState(entry: DirectoryEntry, hit: Bool) = {
