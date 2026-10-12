@@ -73,19 +73,13 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   // NOTE: allocation-scoped counters only increment when a request ALLOCATES a fresh MSHR
   // (requests that queue behind an existing same-set MSHR are not counted there).
   val ctr_pf_hint_req_accepted       = RegInit(0.U(64.W))
-  val ctr_pf_hint_req_blocked_cycles = RegInit(0.U(64.W))
-  val ctr_pf_hint_alloc_dir_miss     = RegInit(0.U(64.W))
-  val ctr_pf_hint_alloc_dir_hit      = RegInit(0.U(64.W))
-  val ctr_demand_alloc_dir_miss              = RegInit(0.U(64.W))
-  val ctr_pf_filled                          = RegInit(0.U(64.W)) // slot of former l2_demand_alloc_dir_hit_on_prefetched
-  val ctr_demand_miss                        = RegInit(0.U(64.W)) // slot of former l2_demand_alloc_dir_hit_on_pf_brought
-  val ctr_demand_queued_behind_prefetch      = RegInit(0.U(64.W))
-  // New counters: demand hit regular, secondary misses, eviction, MSHR utilization, stalls
-  val ctr_demand_alloc_dir_hit_regular       = RegInit(0.U(64.W))
-  val ctr_secondary_misses                   = RegInit(0.U(64.W))
+  val ctr_pf_filled                          = RegInit(0.U(64.W))
+  val ctr_misses                             = RegInit(0.U(64.W)) // every A-channel lookup that misses
+  val ctr_total_accesses                     = RegInit(0.U(64.W)) // every A-channel request accepted
+  // Eviction, MSHR utilization, stalls
   val ctr_evictions_dirty                    = RegInit(0.U(64.W))
   val ctr_evictions_clean                    = RegInit(0.U(64.W))
-  val ctr_pf_evicted_then_demanded           = RegInit(0.U(64.W)) // slot of former l2_evictions_prefetched
+  val ctr_pf_evicted_then_demanded           = RegInit(0.U(64.W))
   val ctr_mshr_occupancy_sum                 = RegInit(0.U(64.W))
   val ctr_mshr_full_cycles                   = RegInit(0.U(64.W))
   val ctr_set_conflict_stall_cycles          = RegInit(0.U(64.W))
@@ -98,19 +92,15 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   val ctr_pf_used_waited                     = RegInit(0.U(64.W))
   val ctr_pf_evicted_unused                  = RegInit(0.U(64.W))
   val ctr_l1pf_miss                          = RegInit(0.U(64.W))
-  val ctr_demand_queued_behind_pf_same_line  = RegInit(0.U(64.W))
-  val ctr_demand_queued_behind_pf_other_line = RegInit(0.U(64.W))
-  val ctr_pf_redundant_dup                   = RegInit(0.U(64.W))
-  val ctr_pf_redundant_l1held                = RegInit(0.U(64.W))
+  // Core-demand misses by request type, and store upgrades (BtoT)
+  val ctr_demand_miss_read_data              = RegInit(0.U(64.W))
+  val ctr_demand_miss_read_instruct          = RegInit(0.U(64.W))
+  val ctr_demand_miss_write                  = RegInit(0.U(64.W))
+  val ctr_demand_miss_upgrade                = RegInit(0.U(64.W))
 
   // Prefetch Hint requests accepted by SinkA (L2)
   when (sinkA.io.req.fire && sinkA.io.req.bits.opcode === Hint) {
     ctr_pf_hint_req_accepted := ctr_pf_hint_req_accepted + 1.U
-  }
-
-  // Prefetch Hint backpressure cycles (Hint valid but not ready)
-  when (sinkA.io.req.valid && sinkA.io.req.bits.opcode === Hint && !sinkA.io.req.ready) {
-    ctr_pf_hint_req_blocked_cycles := ctr_pf_hint_req_blocked_cycles + 1.U
   }
 
   val directory = Module(new Directory(params))
@@ -269,32 +259,20 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     a.way     := way
     a.tag     := r.tag
     a.hit     := false.B
-    a.hint    := false.B
-    a.l1held  := false.B
     a.acquire := isAcquire
+    a.write   := isAcquire && r.param =/= TLPermissions.NtoB
     a.get     := r.opcode === Get
     a.l1pf    := pfUseIsL1pf(r)
     a
   }
 
-  // Late prefetch — demand request queues behind in-flight prefetch MSHR.
-  // Split by whether the demand is for the line being prefetched (a late
-  // prefetch) or another line in the set (the prefetch occupying the set's
-  // only MSHR); the two sum to l2_demand_queued_behind_prefetch.
+  // Late prefetch: a demand queues behind the in-flight prefetch MSHR of its
+  // own line. Feeds the tracker's waited flag (l2_pf_used_waited) below.
   val matched_mshr_is_hint = Mux1H(lowerMatches1, mshrs.map(_.io.status.bits.is_hint))
   val matched_mshr_tag     = Mux1H(lowerMatches1, mshrs.map(_.io.status.bits.tag))
   val queued_behind_pf = request.valid && request.ready && queue && request.bits.prio(0) &&
                          request.bits.opcode =/= Hint && matched_mshr_is_hint
   val queued_same_line = matched_mshr_tag === request.bits.tag
-  when (queued_behind_pf) {
-    ctr_demand_queued_behind_prefetch := ctr_demand_queued_behind_prefetch + 1.U
-  }
-  when (queued_behind_pf && queued_same_line) {
-    ctr_demand_queued_behind_pf_same_line := ctr_demand_queued_behind_pf_same_line + 1.U
-  }
-  when (queued_behind_pf && !queued_same_line) {
-    ctr_demand_queued_behind_pf_other_line := ctr_demand_queued_behind_pf_other_line + 1.U
-  }
 
   // Per MSHR: a core demand for the same line is queued behind this Hint. Read
   // by the tracker when the Hint's fill is written, so the line's first use is
@@ -309,11 +287,6 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     val finishing = mshr_selectOH(i) && m.io.schedule.bits.reload
     when (finishing) { pf_waited(i) := false.B }
     .elsewhen (queued_core_demand_same_line && lowerMatches1(i)) { pf_waited(i) := true.B }
-  }
-
-  // Secondary miss — any request queued behind an existing same-set MSHR
-  when (request.valid && request.ready && queue) {
-    ctr_secondary_misses := ctr_secondary_misses + 1.U
   }
 
   // If this goes to the scheduled MSHR, it may need to be bypassed
@@ -426,8 +399,6 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   }
 
   // Using directory result
-  val alloc_is_hint   = params.dirReg(RegNext(alloc_uses_directory && request.bits.opcode === Hint && request.bits.prio(0)))
-  val alloc_is_demand = params.dirReg(RegNext(alloc_uses_directory && request.bits.opcode =/= Hint && request.bits.prio(0) && !request.bits.control.flush && !request.bits.control.invalidate))
 
 
   // Every directory write, at enqueue: the tracker is never older than the
@@ -442,19 +413,16 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   pfUse.io.write.bits.waited  := Mux1H(mshr_selectOH, pf_waited)
 
   // Lookups: demands on fresh allocations AND on reloads of a queued request
-  // for a different tag in the same set (both hit and miss), plus allocating
-  // Hints (for the redundancy split, so it sums to l2_pf_hint_alloc_dir_hit).
-  // Request info is delayed to meet the directory result.
+  // for a different tag in the same set (both hit and miss). Request info is
+  // delayed to meet the directory result.
   val pfUse_reload_req = Mux(bypass, WireInit(new QueuedRequest(params), init = request.bits), requests.io.data)
   val pfUse_lookup_req = Mux(mshr_uses_directory, pfUse_reload_req, WireInit(new QueuedRequest(params), init = request.bits))
   val pfUse_lookup_demand = params.dirReg(RegNext(directory.io.read.valid && pfUseIsDemand(pfUse_lookup_req), false.B))
   val pfUse_lookup = params.dirReg(RegNext(pfUseAccess(pfUse_lookup_req, directory.io.read.bits.set, 0.U)))
-  pfUse.io.lookup.valid := (pfUse_lookup_demand || alloc_is_hint) && directory.io.result.valid
+  pfUse.io.lookup.valid := pfUse_lookup_demand && directory.io.result.valid
   pfUse.io.lookup.bits  := pfUse_lookup
   pfUse.io.lookup.bits.way    := directory.io.result.bits.way
   pfUse.io.lookup.bits.hit    := directory.io.result.bits.hit
-  pfUse.io.lookup.bits.hint   := alloc_is_hint
-  pfUse.io.lookup.bits.l1held := directory.io.result.bits.clients =/= 0.U
 
   // Same-tag reload: the queued demand takes over the MSHR's line with no lookup.
   val pfUse_repeat = will_reload && scheduleTag === Mux(bypass, request.bits.tag, requests.io.data.tag)
@@ -468,27 +436,32 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   ctr_pf_used_waited    := ctr_pf_used_waited    + pfUse.io.usedWaited
   ctr_pf_evicted_unused := ctr_pf_evicted_unused + pfUse.io.evictUnused
   ctr_pf_filled                := ctr_pf_filled                + pfUse.io.filled
-  ctr_demand_miss              := ctr_demand_miss              + pfUse.io.demandMiss
   ctr_l1pf_miss                := ctr_l1pf_miss                + pfUse.io.l1pfMiss
   ctr_pf_evicted_then_demanded := ctr_pf_evicted_then_demanded + pfUse.io.evictedThenDemanded
-  ctr_pf_redundant_dup         := ctr_pf_redundant_dup         + pfUse.io.redundantDup
-  ctr_pf_redundant_l1held      := ctr_pf_redundant_l1held      + pfUse.io.redundantL1held
+  ctr_demand_miss_read_data     := ctr_demand_miss_read_data     + pfUse.io.demandMissReadData
+  ctr_demand_miss_read_instruct := ctr_demand_miss_read_instruct + pfUse.io.demandMissReadInstr
+  ctr_demand_miss_write         := ctr_demand_miss_write         + pfUse.io.demandMissWrite
 
-  // Prefetch miss (Hint allocated MSHR, directory says miss: prefetching data not in L2)
-  when (alloc_is_hint && directory.io.result.valid && !directory.io.result.bits.hit) {
-    ctr_pf_hint_alloc_dir_miss := ctr_pf_hint_alloc_dir_miss + 1.U
-  }
-  // Prefetch hit (Hint allocated MSHR, directory says hit: data already in L2)
-  when (alloc_is_hint && directory.io.result.valid && directory.io.result.bits.hit) {
-    ctr_pf_hint_alloc_dir_hit := ctr_pf_hint_alloc_dir_hit + 1.U
-  }
-  // Demand miss (demand allocates MSHR, directory miss)
-  when (alloc_is_demand && directory.io.result.valid && !directory.io.result.bits.hit) {
-    ctr_demand_alloc_dir_miss := ctr_demand_alloc_dir_miss + 1.U
-  }
-  // Demand hit on non-prefetched line (regular cache hit)
-  when (alloc_is_demand && directory.io.result.valid && directory.io.result.bits.hit && !directory.io.result.bits.prefetched) {
-    ctr_demand_alloc_dir_hit_regular := ctr_demand_alloc_dir_hit_regular + 1.U
+  // All L2 traffic from the inner side: every A-channel request accepted
+  // (core and L1D-prefetcher Acquires, Gets, Hints, Puts, atomics), and every
+  // directory lookup by one of them that misses (fresh allocations and
+  // different-tag reloads, as for the tracker's lookups).
+  val evt_total_access = sinkA.io.req.fire
+  val l2_lookup_a = params.dirReg(RegNext(directory.io.read.valid && pfUse_lookup_req.prio(0) &&
+    !pfUse_lookup_req.control.flush && !pfUse_lookup_req.control.invalidate, false.B))
+  val evt_miss = l2_lookup_a && directory.io.result.valid && !directory.io.result.bits.hit
+  when (evt_total_access) { ctr_total_accesses := ctr_total_accesses + 1.U }
+  when (evt_miss)         { ctr_misses         := ctr_misses         + 1.U }
+
+  // Store upgrade: a core Acquire BtoT (the L1 holds the line read-only and
+  // needs write permission). Counted once per request as SinkA accepts it. A
+  // permission miss in the L1; in an inclusive L2 the line is resident, so it
+  // is an L2 hit and not part of l2_misses.
+  val evt_demand_upgrade = sinkA.io.req.fire &&
+    (sinkA.io.req.bits.opcode === AcquireBlock || sinkA.io.req.bits.opcode === AcquirePerm) &&
+    sinkA.io.req.bits.param === TLPermissions.BtoT && !pfUseIsL1pf(sinkA.io.req.bits)
+  when (evt_demand_upgrade) {
+    ctr_demand_miss_upgrade := ctr_demand_miss_upgrade + 1.U
   }
 
   // Eviction counters: detect when a Release (not ProbeAck) fires on the schedule
@@ -536,31 +509,17 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
 
   // AutoCounter (PerfCounter) annotations for FireSim
   val evt_prefetch_req     = sinkA.io.req.fire && sinkA.io.req.bits.opcode === Hint
-  val evt_prefetch_blocked = sinkA.io.req.valid && sinkA.io.req.bits.opcode === Hint && !sinkA.io.req.ready
-  val evt_prefetch_miss    = alloc_is_hint && directory.io.result.valid && !directory.io.result.bits.hit
-  val evt_prefetch_hit     = alloc_is_hint && directory.io.result.valid && directory.io.result.bits.hit
-  val evt_demand_miss      = alloc_is_demand && directory.io.result.valid && !directory.io.result.bits.hit
-  val evt_late_prefetch    = request.valid && request.ready && queue && request.bits.prio(0) && request.bits.opcode =/= Hint && matched_mshr_is_hint
 
   PerfCounter(evt_prefetch_req,         "l2_pf_hint_req_accepted",       "L2 prefetch Hint requests accepted (SinkA)")
-  PerfCounter(evt_prefetch_blocked,     "l2_pf_hint_req_blocked_cycles", "L2 prefetch Hint backpressure cycles (valid && !ready)")
-  PerfCounter(evt_prefetch_miss,        "l2_pf_hint_alloc_dir_miss",     "L2 prefetch Hint alloc + directory miss (brings new line)")
-  PerfCounter(evt_prefetch_hit,         "l2_pf_hint_alloc_dir_hit",      "L2 prefetch Hint alloc + directory hit (line already present)")
-  PerfCounter(evt_demand_miss,          "l2_demand_alloc_dir_miss",      "L2 demand alloc + directory miss")
-  PerfCounter(evt_late_prefetch,        "l2_demand_queued_behind_prefetch",      "L2 demand queued behind in-flight prefetch (same-set MSHR)")
-  PerfCounter(evt_late_prefetch && queued_same_line,  "l2_demand_queued_behind_pf_same_line",  "L2 demand queued behind an in-flight prefetch of the same line")
-  PerfCounter(evt_late_prefetch && !queued_same_line, "l2_demand_queued_behind_pf_other_line", "L2 demand queued behind an in-flight prefetch of another line in the set")
 
   // PerfCounter annotations for new counters
-  val evt_demand_hit_regular_pc = alloc_is_demand && directory.io.result.valid && directory.io.result.bits.hit && !directory.io.result.bits.prefetched
-  val evt_secondary_miss_pc = request.valid && request.ready && queue
   val evt_evict_dirty_pc = evt_eviction && schedule.c.bits.dirty
   val evt_evict_clean_pc = evt_eviction && !schedule.c.bits.dirty
   val evt_mshr_full_pc = abc_mshr_valid.reduce(_ && _)
   val evt_set_conflict_stall_pc = stall_abc.reduce(_ || _)
 
-  PerfCounter(evt_demand_hit_regular_pc,   "l2_demand_alloc_dir_hit_regular",   "L2 demand alloc + directory hit on non-prefetched line")
-  PerfCounter(evt_secondary_miss_pc,       "l2_secondary_misses",               "L2 request queued behind existing same-set MSHR")
+  PerfCounter(evt_total_access,            "total_l2_accesses",                 "L2 A-channel requests accepted (all inner traffic, incl. Hints)")
+  PerfCounter(evt_miss,                    "l2_misses",                         "L2 A-channel lookups that miss (all inner traffic, incl. Hints)")
   PerfCounter(evt_evict_dirty_pc,          "l2_evictions_dirty",                "L2 dirty evictions (writeback to memory)")
   PerfCounter(evt_evict_clean_pc,          "l2_evictions_clean",                "L2 clean evictions (silent drop)")
   // Note: mshr_occupancy_sum is an accumulator (not a boolean event), tracked only via register counter
@@ -573,11 +532,12 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   PerfCounter(pfUse.io.usedWaited,         "l2_pf_used_waited",                 "L2 prefetched lines first used by a demand that waited on the in-flight prefetch")
   PerfCounter(pfUse.io.evictUnused,        "l2_pf_evicted_unused",              "L2 prefetched lines evicted before any use")
   PerfCounter(pfUse.io.filled,             "l2_pf_filled",                      "L2 lines installed by a prefetch (any path)")
-  PerfCounter(pfUse.io.demandMiss,         "l2_demand_miss",                    "L2 core-demand lookups that miss (alloc + reload; excl. L1D-prefetcher)")
   PerfCounter(pfUse.io.l1pfMiss,           "l2_l1pf_miss",                      "L2 lookups by L1D-prefetcher Acquires that miss")
   PerfCounter(pfUse.io.evictedThenDemanded,"l2_pf_evicted_then_demanded",       "L2 prefetched lines evicted unused, then missed on by a demand (per-set ghost; lower bound)")
-  PerfCounter(pfUse.io.redundantDup,       "l2_pf_redundant_dup",               "L2 Hint alloc hits on a line an earlier prefetch brought and nobody has used")
-  PerfCounter(pfUse.io.redundantL1held,    "l2_pf_redundant_l1held",            "L2 Hint alloc hits on a line held by an inner (L1) cache")
+  PerfCounter(pfUse.io.demandMissReadData, "l2_demand_miss_read_data",          "L2 core-demand misses for an Acquire NtoB (L1D load)")
+  PerfCounter(pfUse.io.demandMissReadInstr,"l2_demand_miss_read_instruct",      "L2 core-demand misses for a Get (L1I fetch)")
+  PerfCounter(pfUse.io.demandMissWrite,    "l2_demand_miss_write",              "L2 core-demand misses for an Acquire NtoT/BtoT (store)")
+  PerfCounter(evt_demand_upgrade,          "l2_demand_miss_upgrade",            "L2 core Acquire BtoT accepted (store to a line the L1 holds read-only; an L2 hit)")
 
   // MSHR response meta-data fetch
   sinkC.io.way :=
@@ -622,33 +582,27 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   // Order must match InclusiveCacheParameters.L2_NUM_COUNTERS and tma_counters.h
   io.l2Counters := VecInit(Seq(
     ctr_pf_hint_req_accepted,              //  0: l2_pf_hint_req_accepted
-    ctr_pf_hint_req_blocked_cycles,        //  1: l2_pf_hint_req_blocked_cycles
-    ctr_pf_hint_alloc_dir_miss,            //  2: l2_pf_hint_alloc_dir_miss
-    ctr_pf_hint_alloc_dir_hit,             //  3: l2_pf_hint_alloc_dir_hit
-    ctr_demand_alloc_dir_miss,             //  4: l2_demand_alloc_dir_miss
-    ctr_pf_filled,                         //  5: l2_pf_filled (was l2_demand_alloc_dir_hit_on_prefetched)
-    ctr_demand_miss,                       //  6: l2_demand_miss (was l2_demand_alloc_dir_hit_on_pf_brought)
-    ctr_demand_queued_behind_prefetch,     //  7: l2_demand_queued_behind_prefetch
-    ctr_demand_alloc_dir_hit_regular,      //  8: l2_demand_alloc_dir_hit_regular
-    ctr_secondary_misses,                  //  9: l2_secondary_misses
-    ctr_evictions_dirty,                   // 10: l2_evictions_dirty
-    ctr_evictions_clean,                   // 11: l2_evictions_clean
-    ctr_pf_evicted_then_demanded,          // 12: l2_pf_evicted_then_demanded (was l2_evictions_prefetched)
-    ctr_mshr_occupancy_sum,                // 13: l2_mshr_occupancy_sum
-    ctr_mshr_full_cycles,                  // 14: l2_mshr_full_cycles
-    ctr_set_conflict_stall_cycles,         // 15: l2_set_conflict_stall_cycles
-    ctr_bank_conflict_cycles,              // 16: l2_bank_conflict_cycles
-    ctr_demand_miss_pending,               // 17: l2_demand_miss_pending
-    ctr_pf_used_acquire,                   // 18: l2_pf_used_acquire
-    ctr_pf_used_get,                       // 19: l2_pf_used_get
-    ctr_pf_used_l1pf,                      // 20: l2_pf_used_l1pf
-    ctr_pf_used_waited,                    // 21: l2_pf_used_waited
-    ctr_pf_evicted_unused,                 // 22: l2_pf_evicted_unused
-    ctr_l1pf_miss,                         // 23: l2_l1pf_miss
-    ctr_demand_queued_behind_pf_same_line, // 24: l2_demand_queued_behind_pf_same_line
-    ctr_demand_queued_behind_pf_other_line,// 25: l2_demand_queued_behind_pf_other_line
-    ctr_pf_redundant_dup,                  // 26: l2_pf_redundant_dup
-    ctr_pf_redundant_l1held                // 27: l2_pf_redundant_l1held
+    ctr_pf_filled,                         //  1: l2_pf_filled
+    ctr_misses,                            //  2: l2_misses
+    ctr_total_accesses,                    //  3: total_l2_accesses
+    ctr_evictions_dirty,                   //  4: l2_evictions_dirty
+    ctr_evictions_clean,                   //  5: l2_evictions_clean
+    ctr_pf_evicted_then_demanded,          //  6: l2_pf_evicted_then_demanded
+    ctr_mshr_occupancy_sum,                //  7: l2_mshr_occupancy_sum
+    ctr_mshr_full_cycles,                  //  8: l2_mshr_full_cycles
+    ctr_set_conflict_stall_cycles,         //  9: l2_set_conflict_stall_cycles
+    ctr_bank_conflict_cycles,              // 10: l2_bank_conflict_cycles
+    ctr_demand_miss_pending,               // 11: l2_demand_miss_pending
+    ctr_pf_used_acquire,                   // 12: l2_pf_used_acquire
+    ctr_pf_used_get,                       // 13: l2_pf_used_get
+    ctr_pf_used_l1pf,                      // 14: l2_pf_used_l1pf
+    ctr_pf_used_waited,                    // 15: l2_pf_used_waited
+    ctr_pf_evicted_unused,                 // 16: l2_pf_evicted_unused
+    ctr_l1pf_miss,                         // 17: l2_l1pf_miss
+    ctr_demand_miss_read_data,             // 18: l2_demand_miss_read_data
+    ctr_demand_miss_read_instruct,         // 19: l2_demand_miss_read_instruct
+    ctr_demand_miss_write,                 // 20: l2_demand_miss_write
+    ctr_demand_miss_upgrade                // 21: l2_demand_miss_upgrade
   ))
 
   def json: String = s"""{"addresses":[${addresses}],${simple},"directory":${directory.json},"subbanks":${bankedStore.json}}"""

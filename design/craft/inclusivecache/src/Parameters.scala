@@ -291,7 +291,7 @@ object InclusiveCacheParameters
   val lfsrBits = 10
   val L2ControlAddress = 0x2010000
   val L2ControlSize = 0x1000
-  val L2_NUM_COUNTERS = 28 // Number of L2 performance counters exposed for TMA
+  val L2_NUM_COUNTERS = 22 // Number of L2 performance counters exposed for TMA
   def out_mshrs(cache: CacheParameters, micro: InclusiveCacheMicroParameters): Int = {
     // We need 2-3 normal MSHRs to cover the Directory latency
     // To fully exploit memory bandwidth-delay-product, we need memCyles/blockBeats MSHRs

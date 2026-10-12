@@ -34,9 +34,8 @@ class PfUseAccess(params: InclusiveCacheParameters) extends InclusiveCacheBundle
   val way     = UInt(params.wayBits.W)
   val tag     = UInt(params.tagBits.W)
   val hit     = Bool() // directory hit (lookups only)
-  val hint    = Bool() // an allocating Hint's lookup (redundancy split); else a demand
-  val l1held  = Bool() // the hit line is held by some inner client (Hint lookups only)
   val acquire = Bool() // AcquireBlock/AcquirePerm from a core demand
+  val write   = Bool() // an Acquire for write permission (NtoT/BtoT): a store miss or upgrade
   val get     = Bool() // Get (in practice the L1I)
   val l1pf    = Bool() // Acquire from an L1D-prefetcher source id
 }
@@ -70,11 +69,12 @@ class PrefetchUseTracker(params: InclusiveCacheParameters) extends Module
     val usedWaited          = Output(Bool())
     val evictUnused         = Output(Bool())
     val filled              = Output(Bool())
-    val demandMiss          = Output(Bool())
+    // Core-demand lookups that miss (excl. the L1D prefetcher), by request type
+    val demandMissReadData  = Output(Bool()) // an Acquire NtoB (L1D load)
+    val demandMissReadInstr = Output(Bool()) // a Get (L1I fetch)
+    val demandMissWrite     = Output(Bool()) // an Acquire NtoT/BtoT (a store miss)
     val l1pfMiss            = Output(Bool())
     val evictedThenDemanded = Output(Bool())
-    val redundantDup        = Output(Bool())
-    val redundantL1held     = Output(Bool())
   })
 
   val unused = RegInit(VecInit.fill(params.cache.sets, params.cache.ways)(false.B))
@@ -103,11 +103,10 @@ class PrefetchUseTracker(params: InclusiveCacheParameters) extends Module
   // ---- lookups ----
   val lk = io.lookup.bits
   val lkBit = unused(lk.set)(lk.way)
-  val lkDemand = io.lookup.valid && !lk.hint
+  val lkDemand = io.lookup.valid
   val lkUse = lkDemand && lk.hit && lkBit
   val lkCoreMiss = lkDemand && !lk.hit && !lk.l1pf && (lk.acquire || lk.get)
   val lkGhost = lkCoreMiss && ghostValid(lk.set) && ghostTag(lk.set) === lk.tag
-  val lkHintHit = io.lookup.valid && lk.hint && lk.hit
 
   // ---- state updates (connect order sets priority) ----
   when (lkUse)          { unused(lk.set)(lk.way) := false.B }
@@ -136,15 +135,11 @@ class PrefetchUseTracker(params: InclusiveCacheParameters) extends Module
   io.usedWaited  := wrWaited || rpLate
   io.evictUnused := io.write.valid && wr.newLine && wrOld
   io.filled      := io.write.valid && wr.brought
-  io.demandMiss  := lkCoreMiss
+  io.demandMissReadData  := lkCoreMiss && lk.acquire && !lk.write
+  io.demandMissReadInstr := lkCoreMiss && lk.get
+  io.demandMissWrite     := lkCoreMiss && lk.write
   io.l1pfMiss    := lkDemand && !lk.hit && lk.l1pf
   io.evictedThenDemanded := lkGhost
-  // A redundant Hint found the line resident because: an earlier prefetch of
-  // ours brought it and nobody has used it yet (duplicate), or an L1 holds it
-  // (prefetching behind the access stream). The rest is derived:
-  // other = l2_pf_hint_alloc_dir_hit - dup - l1held.
-  io.redundantDup    := lkHintHit && lkBit
-  io.redundantL1held := lkHintHit && !lkBit && lk.l1held
 }
 
 object PrefetchUseTracker
