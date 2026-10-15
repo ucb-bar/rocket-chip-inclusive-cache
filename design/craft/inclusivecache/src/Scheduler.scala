@@ -406,7 +406,10 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   pfUse.io.write.valid        := directory.io.write.fire
   pfUse.io.write.bits.set     := schedule.dir.bits.set
   pfUse.io.write.bits.way     := schedule.dir.bits.way
-  pfUse.io.write.bits.brought := schedule.dir.bits.data.prefetch_brought
+  // A prefetch fill is a Hint's final write of a line it missed on (the
+  // eviction write before it installs INVALID; so does a denied grant).
+  pfUse.io.write.bits.brought := Mux1H(mshr_selectOH, mshrs.map(_.io.status.bits.is_hint)) &&
+    schedule.dirNewLine && schedule.dir.bits.data.state =/= MetaData.INVALID
   pfUse.io.write.bits.newLine := schedule.dirNewLine
   pfUse.io.write.bits.oldTag  := schedule.dirOldTag
   pfUse.io.write.bits.newTag  := schedule.dir.bits.data.tag
