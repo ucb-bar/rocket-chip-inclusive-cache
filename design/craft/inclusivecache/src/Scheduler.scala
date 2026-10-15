@@ -240,8 +240,11 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     lowerMatches))
 
   // Prefetch-use tracker (PrefetchUseTracker.scala). Observational only: it reads
-  // scheduler/directory signals and drives nothing but the counters below.
-  val pfUse = Module(new PrefetchUseTracker(params))
+  // scheduler/directory signals and drives nothing but the counters below. It
+  // keeps one row per set for the ABC MSHRs (the BC/C MSHRs never move a line
+  // in or out of a set in the last-level cache).
+  val nAbc = params.mshrs - 2
+  val pfUse = Module(new PrefetchUseTracker(params, nAbc))
   val l1pfRanges = PrefetchUseTracker.l1pfSourceRanges(params)
   println(s"InclusiveCache: L1 prefetch source ids ${if (l1pfRanges.isEmpty) "none" else l1pfRanges.mkString(", ")}")
 
@@ -252,10 +255,9 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
       l1pfRanges.map(_.contains(r.source)).foldLeft(false.B)(_ || _)
   def pfUseIsCoreDemand(r: QueuedRequest): Bool =
     pfUseIsDemand(r) && (r.opcode === AcquireBlock || r.opcode === AcquirePerm || r.opcode === Get) && !pfUseIsL1pf(r)
-  def pfUseAccess(r: QueuedRequest, set: UInt, way: UInt): PfUseAccess = {
+  def pfUseAccess(r: QueuedRequest, way: UInt): PfUseAccess = {
     val a = Wire(new PfUseAccess(params))
     val isAcquire = r.opcode === AcquireBlock || r.opcode === AcquirePerm
-    a.set     := set
     a.way     := way
     a.tag     := r.tag
     a.hit     := false.B
@@ -401,37 +403,59 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   // Using directory result
 
 
-  // Every directory write, at enqueue: the tracker is never older than the
-  // directory, so the directory's own write bypass needs no copy here.
-  pfUse.io.write.valid        := directory.io.write.fire
-  pfUse.io.write.bits.set     := schedule.dir.bits.set
-  pfUse.io.write.bits.way     := schedule.dir.bits.way
-  // A prefetch fill is a Hint's final write of a line it missed on (the
-  // eviction write before it installs INVALID; so does a denied grant).
-  pfUse.io.write.bits.brought := Mux1H(mshr_selectOH, mshrs.map(_.io.status.bits.is_hint)) &&
+  // Every directory read; the tracker reads the set's row alongside it.
+  pfUse.io.read.valid := directory.io.read.valid
+  pfUse.io.read.bits  := directory.io.read.bits.set
+
+  // The scheduled MSHR, if it is an ABC MSHR, owns the write/repeat/finish events.
+  val pfUse_sel = mshr_selectOH(nAbc - 1, 0)
+  val pfUse_selAbc = pfUse_sel.orR
+  pfUse.io.sel    := pfUse_sel
+  pfUse.io.selSet := scheduleSet
+  pfUse.io.finish := pfUse_selAbc && schedule.reload
+
+  // Every directory write by an ABC MSHR, at enqueue: the tracker is never
+  // older than the directory, so the directory's own write bypass needs no
+  // copy here. A prefetch fill is a Hint's final write of a line it missed on
+  // (the eviction write before it installs INVALID; so does a denied grant).
+  val pfUse_brought = Mux1H(mshr_selectOH, mshrs.map(_.io.status.bits.is_hint)) &&
     schedule.dirNewLine && schedule.dir.bits.data.state =/= MetaData.INVALID
+  pfUse.io.write.valid        := directory.io.write.fire && pfUse_selAbc
+  pfUse.io.write.bits.way     := schedule.dir.bits.way
+  pfUse.io.write.bits.brought := pfUse_brought
   pfUse.io.write.bits.newLine := schedule.dirNewLine
   pfUse.io.write.bits.oldTag  := schedule.dirOldTag
   pfUse.io.write.bits.newTag  := schedule.dir.bits.data.tag
   pfUse.io.write.bits.waited  := Mux1H(mshr_selectOH, pf_waited)
+  assert (!(directory.io.write.fire && !pfUse_selAbc && (schedule.dirNewLine || pfUse_brought)),
+    "PrefetchUseTracker: a BC/C MSHR moved a line in or out of a set")
 
-  // Lookups: demands on fresh allocations AND on reloads of a queued request
-  // for a different tag in the same set (both hit and miss). Request info is
+  // Lookups: every directory result for an ABC MSHR loads (fresh allocation)
+  // or keeps (reload of a queued request for a different tag in the MSHR's own
+  // set) that MSHR's row; demands, hit or miss, are counted. Request info is
   // delayed to meet the directory result.
   val pfUse_reload_req = Mux(bypass, WireInit(new QueuedRequest(params), init = request.bits), requests.io.data)
   val pfUse_lookup_req = Mux(mshr_uses_directory, pfUse_reload_req, WireInit(new QueuedRequest(params), init = request.bits))
   val pfUse_lookup_demand = params.dirReg(RegNext(directory.io.read.valid && pfUseIsDemand(pfUse_lookup_req), false.B))
-  val pfUse_lookup = params.dirReg(RegNext(pfUseAccess(pfUse_lookup_req, directory.io.read.bits.set, 0.U)))
-  pfUse.io.lookup.valid := pfUse_lookup_demand && directory.io.result.valid
-  pfUse.io.lookup.bits  := pfUse_lookup
-  pfUse.io.lookup.bits.way    := directory.io.result.bits.way
-  pfUse.io.lookup.bits.hit    := directory.io.result.bits.hit
+  val pfUse_lookup_reload = params.dirReg(RegNext(mshr_uses_directory, false.B))
+  val pfUse_lookup = params.dirReg(RegNext(pfUseAccess(pfUse_lookup_req, 0.U)))
+  val pfUse_lookup_mshr = directoryFanout(nAbc - 1, 0)
+  pfUse.io.lookup.valid := directory.io.result.valid && pfUse_lookup_mshr.orR
+  pfUse.io.lookup.bits.mshr   := pfUse_lookup_mshr
+  pfUse.io.lookup.bits.reload := pfUse_lookup_reload
+  pfUse.io.lookup.bits.demand := pfUse_lookup_demand
+  pfUse.io.lookup.bits.access := pfUse_lookup
+  pfUse.io.lookup.bits.access.way := directory.io.result.bits.way
+  pfUse.io.lookup.bits.access.hit := directory.io.result.bits.hit
+  assert (!(pfUse_lookup_demand && directory.io.result.valid) || pfUse_lookup_mshr.orR,
+    "PrefetchUseTracker: a demand lookup went to a BC/C MSHR")
+  assert (pfUse.io.ready || !directory.io.read.valid)
 
   // Same-tag reload: the queued demand takes over the MSHR's line with no lookup.
   val pfUse_repeat = will_reload && scheduleTag === Mux(bypass, request.bits.tag, requests.io.data.tag)
   val scheduleWay = Mux1H(mshr_selectOH, mshrs.map(_.io.status.bits.way))
-  pfUse.io.repeat.valid := pfUse_repeat && pfUseIsDemand(pfUse_reload_req)
-  pfUse.io.repeat.bits  := pfUseAccess(pfUse_reload_req, scheduleSet, scheduleWay)
+  pfUse.io.repeat.valid := pfUse_repeat && pfUseIsDemand(pfUse_reload_req) && pfUse_selAbc
+  pfUse.io.repeat.bits  := pfUseAccess(pfUse_reload_req, scheduleWay)
 
   ctr_pf_used_acquire   := ctr_pf_used_acquire   + pfUse.io.usedAcquire
   ctr_pf_used_get       := ctr_pf_used_get       + pfUse.io.usedGet

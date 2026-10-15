@@ -3,34 +3,49 @@ package sifive.blocks.inclusivecache
 import chisel3._
 import chisel3.util._
 import freechips.rocketchip.diplomacy.IdRange
+import freechips.rocketchip.util.DescribedSRAM
 
 // Observational prefetch-use bookkeeping for the TMA counters.
 //
-// One "unused" bit per (set, way), kept OUTSIDE the directory so that clearing
-// it on a demand hit never costs a directory write. The cache's own state and
-// timing are untouched; this only watches the scheduler.
+// Per set, one row in a tracker RAM kept OUTSIDE the directory, so the
+// cache's own state and timing are untouched; this only watches the scheduler.
 //
-//   set   : a directory write installs a line a Hint brought (prefetch_brought)
-//   clear : a directory write invalidates the slot or installs another line
-//   clear : the first demand to reach the line (lookup hit, or a same-tag
-//           reload onto the MSHR that holds it), which is counted as a use
+//   unused(w) : way w holds a line a Hint brought that no demand has used yet
+//     set   : a directory write installs a line a Hint brought (prefetch fill)
+//     clear : a directory write invalidates the way or installs another line
+//     clear : the first demand to reach the line (lookup hit, or a same-tag
+//             reload onto the MSHR that holds it), which is counted as a use
+//   ghost     : the tag of the last prefetched line evicted unused from the
+//               set; a later core-demand miss on that tag is a prefetch that
+//               had the right address but did not survive until use (too
+//               early / self-evicted). One entry per set, so
+//               evicted_then_demanded is a lower bound.
 //
 // Because a bit is cleared on first use, each prefetched line is credited at
-// most once, however many times an L1 re-requests it. (The directory's
-// prefetch_brought flag is only cleared by a writeback, which a Get hit never
-// performs, so counters built on it re-credit every L1I refetch.)
+// most once, however many times an L1 re-requests it (an L1I Get hit does not
+// write the directory, so a directory flag could not be cleared by it).
 //
 // Every filled line ends in exactly one of: used_{acquire,get,l1pf,waited},
 // evicted_unused, or still resident and unused when the counters are read.
 //
-// A one-entry "ghost" per set remembers the tag of the last prefetched line
-// evicted unused; a later demand miss on that tag is a prefetch that had the
-// right address but did not survive until use (too early / self-evicted).
-// One entry per set makes evicted_then_demanded a lower bound.
+// Access pattern. While an ABC MSHR works on a set it is the only thing that
+// can change that set's row (other A requests to the set queue behind it; the
+// BC/C MSHRs never move a line in or out of the set in the last-level cache).
+// So the row is read alongside the directory read that allocates the MSHR,
+// held in a per-MSHR register while the MSHR works (updated by its lookups,
+// directory writes and same-tag reloads), and written back when it finishes.
+// That is at most one RAM read (with each directory read) and one RAM write
+// (the one scheduled MSHR) per cycle.
+
+class PfUseRow(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
+{
+  val ghostTag   = UInt(params.tagBits.W)
+  val ghostValid = Bool()
+  val unused     = UInt(params.cache.ways.W) // bit w = way w
+}
 
 class PfUseAccess(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
 {
-  val set     = UInt(params.setBits.W)
   val way     = UInt(params.wayBits.W)
   val tag     = UInt(params.tagBits.W)
   val hit     = Bool() // directory hit (lookups only)
@@ -40,27 +55,43 @@ class PfUseAccess(params: InclusiveCacheParameters) extends InclusiveCacheBundle
   val l1pf    = Bool() // Acquire from an L1D-prefetcher source id
 }
 
+class PfUseLookup(params: InclusiveCacheParameters, nMSHRs: Int) extends InclusiveCacheBundle(params)
+{
+  val mshr   = UInt(nMSHRs.W) // one-hot: the MSHR the directory result goes to
+  val reload = Bool()         // a different-tag reload in the MSHR's own set: keep its row
+  val demand = Bool()         // a demand lookup, to be counted
+  val access = new PfUseAccess(params)
+}
+
 class PfUseWrite(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
 {
-  val set     = UInt(params.setBits.W)
   val way     = UInt(params.wayBits.W)
-  val brought = Bool() // the written entry has prefetch_brought set (a prefetch fill)
-  val newLine = Bool() // slot invalidated or refilled with a different line
-  val oldTag  = UInt(params.tagBits.W) // tag in the slot before this write
+  val brought = Bool() // the write installs a line a Hint brought (a prefetch fill)
+  val newLine = Bool() // way invalidated or refilled with a different line
+  val oldTag  = UInt(params.tagBits.W) // tag in the way before this write
   val newTag  = UInt(params.tagBits.W) // tag being written
   val waited  = Bool() // a core demand for this line queued behind the writing (Hint) MSHR
 }
 
-class PrefetchUseTracker(params: InclusiveCacheParameters) extends Module
+class PrefetchUseTracker(params: InclusiveCacheParameters, nMSHRs: Int) extends Module
 {
   val io = IO(new Bundle {
+    // Every directory read, in the cycle it is issued (Scheduler: directory.io.read)
+    val read   = Flipped(Valid(UInt(params.setBits.W)))
+    // Directory result for an ABC MSHR, aligned with directory.io.result
+    val lookup = Flipped(Valid(new PfUseLookup(params, nMSHRs)))
+    // The scheduled MSHR (one-hot over the ABC MSHRs) and its set; the three
+    // events below all belong to it
+    val sel    = Input(UInt(nMSHRs.W))
+    val selSet = Input(UInt(params.setBits.W))
     // Directory write, at enqueue (Scheduler: directory.io.write.fire)
     val write  = Flipped(Valid(new PfUseWrite(params)))
-    // Directory lookup by a demand or an allocating Hint, aligned with directory.io.result
-    val lookup = Flipped(Valid(new PfUseAccess(params)))
-    // Demand reloaded onto its MSHR with the same tag (no directory lookup).
-    // Same MSHR as any same-cycle write, so same set/way.
+    // Demand reloaded onto the MSHR with the same tag (no directory lookup)
     val repeat = Flipped(Valid(new PfUseAccess(params)))
+    // The MSHR finishes its request (schedule.reload): write its row back
+    val finish = Input(Bool())
+    // Reset wipe of the RAM is complete
+    val ready  = Output(Bool())
 
     // Per-cycle increments (lookup and repeat can both count in one cycle)
     val usedAcquire         = Output(UInt(2.W))
@@ -77,18 +108,63 @@ class PrefetchUseTracker(params: InclusiveCacheParameters) extends Module
     val evictedThenDemanded = Output(Bool())
   })
 
-  val unused = RegInit(VecInit.fill(params.cache.sets, params.cache.ways)(false.B))
-  val ghostValid = RegInit(VecInit.fill(params.cache.sets)(false.B))
-  val ghostTag = Reg(Vec(params.cache.sets, UInt(params.tagBits.W)))
+  val rowBits = new PfUseRow(params).getWidth
+  val rows = DescribedSRAM(
+    name = "pf_use_rows",
+    desc = "Prefetch-use tracker RAM",
+    size = params.cache.sets,
+    data = UInt(rowBits.W)
+  )
+  val held = Reg(Vec(nMSHRs, new PfUseRow(params)))
 
-  // ---- directory write ----
+  // Wipe the RAM to 0s after reset. Starts no later than the Directory's own
+  // wipe and has the same length, so it is done before the first lookup.
+  val wipeCount = RegInit(0.U((params.setBits + 1).W))
+  val wipeDone = wipeCount(params.setBits)
+  when (!wipeDone) { wipeCount := wipeCount + 1.U }
+  io.ready := wipeDone
+  assert (wipeDone || !io.read.valid, "PrefetchUseTracker: directory read before the tracker RAM wipe finished")
+
+  // ---- RAM read, aligned like the Directory's own read ----
+  val ren  = io.read.valid
+  val ren1 = RegNext(ren, false.B)
+  val ramRow = params.dirReg(rows.read(io.read.bits, ren), ren1).asTypeOf(new PfUseRow(params))
+
+  // ---- lookups: load (or keep) the MSHR's row, count a demand's use or miss ----
+  val lk = io.lookup.bits
+  val lkRow = Mux(lk.reload, Mux1H(lk.mshr, held), ramRow)
+  val lkBit = lkRow.unused(lk.access.way)
+  val lkDemand = io.lookup.valid && lk.demand
+  val lkUse = lkDemand && lk.access.hit && lkBit
+  val lkCoreMiss = lkDemand && !lk.access.hit && !lk.access.l1pf && (lk.access.acquire || lk.access.get)
+  val lkGhost = lkCoreMiss && lkRow.ghostValid && lkRow.ghostTag === lk.access.tag
+
+  val lkNext = WireInit(lkRow)
+  when (lkUse)   { lkNext.unused := lkRow.unused & ~UIntToOH(lk.access.way, params.cache.ways) }
+  when (lkGhost) { lkNext.ghostValid := false.B }
+
+  // ---- directory write by the scheduled MSHR ----
   // A prefetch fill that a core demand is already queued behind is consumed by
   // that demand: count it as waited now and leave the bit clear, so however
   // the demand later reaches the line it is not counted again.
+  val selRow = Mux1H(io.sel, held)
   val wr = io.write.bits
-  val wrOld = unused(wr.set)(wr.way)
+  val wrMask = UIntToOH(wr.way, params.cache.ways)
+  val wrOld = selRow.unused(wr.way)
   val wrWaited = io.write.valid && wr.brought && wr.waited
   val wrNew = (wr.brought && !wr.waited) || (wrOld && !wr.newLine)
+  val wrEvictUnused = io.write.valid && wr.newLine && wrOld
+
+  val afterWrite = WireInit(selRow)
+  when (io.write.valid) {
+    afterWrite.unused := (selRow.unused & ~wrMask) | Mux(wrNew, wrMask, 0.U)
+    // Re-prefetched before any demand asked for it: the old eviction no longer decides anything
+    when (wr.brought && selRow.ghostValid && selRow.ghostTag === wr.newTag) { afterWrite.ghostValid := false.B }
+    when (wrEvictUnused) {
+      afterWrite.ghostValid := true.B
+      afterWrite.ghostTag   := wr.oldTag
+    }
+  }
 
   // ---- same-tag reload ----
   // A repeat sees the line as this cycle's write leaves it. If that write is
@@ -96,49 +172,41 @@ class PrefetchUseTracker(params: InclusiveCacheParameters) extends Module
   // queue-time flag above already counted it; this catches a demand that was
   // bypassed straight onto the MSHR in its final cycle.)
   val rp = io.repeat.bits
-  val rpCur  = Mux(io.write.valid, wrNew, unused(rp.set)(rp.way))
-  val rpUse  = io.repeat.valid && rpCur
+  val rpUse  = io.repeat.valid && afterWrite.unused(rp.way)
   val rpLate = rpUse && io.write.valid && wr.brought && !rp.l1pf
 
-  // ---- lookups ----
-  val lk = io.lookup.bits
-  val lkBit = unused(lk.set)(lk.way)
-  val lkDemand = io.lookup.valid
-  val lkUse = lkDemand && lk.hit && lkBit
-  val lkCoreMiss = lkDemand && !lk.hit && !lk.l1pf && (lk.acquire || lk.get)
-  val lkGhost = lkCoreMiss && ghostValid(lk.set) && ghostTag(lk.set) === lk.tag
+  val afterRepeat = WireInit(afterWrite)
+  when (rpUse) { afterRepeat.unused := afterWrite.unused & ~UIntToOH(rp.way, params.cache.ways) }
 
-  // ---- state updates (connect order sets priority) ----
-  when (lkUse)          { unused(lk.set)(lk.way) := false.B }
-  when (io.write.valid) { unused(wr.set)(wr.way) := wrNew }
-  when (rpUse)          { unused(rp.set)(rp.way) := false.B }
-
-  when (lkGhost) { ghostValid(lk.set) := false.B }
-  // Re-prefetched before any demand asked for it: the old eviction no longer decides anything
-  when (io.write.valid && wr.brought && ghostValid(wr.set) && ghostTag(wr.set) === wr.newTag) {
-    ghostValid(wr.set) := false.B
-  }
-  when (io.evictUnused) {
-    ghostValid(wr.set) := true.B
-    ghostTag(wr.set)   := wr.oldTag
-  }
-
-  assert (!(io.write.valid && io.repeat.valid) || (wr.set === rp.set && wr.way === rp.way),
+  assert (!(io.write.valid && io.repeat.valid) || wr.way === rp.way,
     "PrefetchUseTracker: repeat and write in one cycle must be the same MSHR's line")
+  assert (!((io.write.valid || io.repeat.valid || io.finish) && io.lookup.valid && (io.sel & lk.mshr).orR),
+    "PrefetchUseTracker: an MSHR cannot get a directory result and be scheduled in one cycle")
+
+  // ---- state updates ----
+  for (i <- 0 until nMSHRs) {
+    when (io.lookup.valid && lk.mshr(i)) { held(i) := lkNext }
+    when ((io.write.valid || io.repeat.valid) && io.sel(i)) { held(i) := afterRepeat }
+  }
+  // One write port: the reset wipe, then MSHR write-backs
+  when (!wipeDone || io.finish) {
+    rows.write(Mux(wipeDone, io.selSet, wipeCount(params.setBits - 1, 0)),
+               Mux(wipeDone, afterRepeat.asUInt, 0.U))
+  }
 
   // ---- counts ----
   def count(use: Bool, a: PfUseAccess, f: PfUseAccess => Bool): UInt = (use && f(a)).asUInt
   val rpOnTime = rpUse && !rpLate
-  io.usedAcquire := count(lkUse, lk, a => a.acquire && !a.l1pf) +& count(rpOnTime, rp, a => a.acquire && !a.l1pf)
-  io.usedGet     := count(lkUse, lk, _.get)                     +& count(rpOnTime, rp, _.get)
-  io.usedL1pf    := count(lkUse, lk, _.l1pf)                    +& count(rpUse,    rp, _.l1pf)
+  io.usedAcquire := count(lkUse, lk.access, a => a.acquire && !a.l1pf) +& count(rpOnTime, rp, a => a.acquire && !a.l1pf)
+  io.usedGet     := count(lkUse, lk.access, _.get)                     +& count(rpOnTime, rp, _.get)
+  io.usedL1pf    := count(lkUse, lk.access, _.l1pf)                    +& count(rpUse,    rp, _.l1pf)
   io.usedWaited  := wrWaited || rpLate
-  io.evictUnused := io.write.valid && wr.newLine && wrOld
+  io.evictUnused := wrEvictUnused
   io.filled      := io.write.valid && wr.brought
-  io.demandMissReadData  := lkCoreMiss && lk.acquire && !lk.write
-  io.demandMissReadInstr := lkCoreMiss && lk.get
-  io.demandMissWrite     := lkCoreMiss && lk.write
-  io.l1pfMiss    := lkDemand && !lk.hit && lk.l1pf
+  io.demandMissReadData  := lkCoreMiss && lk.access.acquire && !lk.access.write
+  io.demandMissReadInstr := lkCoreMiss && lk.access.get
+  io.demandMissWrite     := lkCoreMiss && lk.access.write
+  io.l1pfMiss    := lkDemand && !lk.access.hit && lk.access.l1pf
   io.evictedThenDemanded := lkGhost
 }
 
