@@ -36,6 +36,8 @@ class ScheduleRequest(params: InclusiveCacheParameters) extends InclusiveCacheBu
   val e = Valid(new SourceERequest(params))
   val x = Valid(new SourceXRequest(params))
   val dir = Valid(new DirectoryWrite(params))
+  val dirNewLine = Bool() // perf only: dir write invalidates the slot or installs a different line
+  val dirOldTag  = UInt(params.tagBits.W) // perf only: tag of the line in the slot before this write
   val reload = Bool() // get next request via allocate (if any)
 }
 
@@ -48,6 +50,19 @@ class MSHRStatus(params: InclusiveCacheParameters) extends InclusiveCacheBundle(
   val nestB  = Bool()
   val blockC = Bool()
   val nestC  = Bool()
+  val is_hint = Bool()
+  val waiting_on_grant = Bool() // TMA: Acquire sent to outer memory, first Grant beat not yet received
+  val hold_needed = Bool() // early Grant must not overwrite this plan's victim yet
+  val hold_slot = UInt(params.holdSlotBits.W)
+  // L2ResponseBypass (FillForward): the outer GrantData this MSHR waits for may be forwarded beat by beat to the inner D,
+  // with this inner response
+  val fwd_ok     = Bool()
+  val fwd_opcode = UInt(3.W)
+  val fwd_param  = UInt(3.W)
+  val fwd_size   = UInt(params.inner.bundle.sizeBits.W)
+  val fwd_source = UInt(params.inner.bundle.sourceBits.W)
+  // L2PageAhead: the request is an internal prefetch (the scheduler's prefetch admission counts these)
+  val is_prefetch = if (params.micro.pageAhead.isDefined) Some(Bool()) else None
 }
 
 class NestedWriteback(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
@@ -92,10 +107,23 @@ class MSHR(params: InclusiveCacheParameters) extends Module
     val sinkd     = Flipped(Valid(new SinkDResponse(params)))
     val sinke     = Flipped(Valid(new SinkEResponse(params)))
     val nestedwb  = Flipped(new NestedWriteback(params))
+    val hold_avail = Input(Bool())
+    val hold_free_slot = Input(UInt(params.holdSlotBits.W))
+    val hold_claim = Output(Bool())
+    val release_data_buffered = Input(Bool())
+    // L2ResponseBypass: the scheduler sent this plan's D in the directory-result cycle (FastHit), or SinkD forwards
+    // this MSHR's GrantData beat by beat (FillForward): s_execute is done
+    val fast_taken = Input(Bool())
+    val fwd_taken  = Input(Bool())
+    // TimingL2FastPop: the scheduler's repeat-reload strobe (this MSHR is scheduled, reloads, and its preselected refill
+    // has its tag), equal to allocate.valid && allocate.bits.repeat without the new-request allocation terms
+    val allocate_repeat = if (params.micro.requestFastPop) Some(Input(Bool())) else None
   })
 
   val request_valid = RegInit(false.B)
   val request = Reg(new FullRequest(params))
+  // L2PageAhead: an AND term that keeps an internal prefetch out of a plan step (true.B without the engine)
+  def notPrefetch(r: QueuedRequest): Bool = if (params.micro.pageAhead.isDefined) !r.isPrefetch else true.B
   val meta_valid = RegInit(false.B)
   val meta = Reg(new DirectoryResult(params))
 
@@ -137,11 +165,48 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   val s_execute        = RegInit(true.B) // D  w_pprobeack, w_grant
   val w_grantack       = RegInit(true.B)
   val s_writeback      = RegInit(true.B) // W  w_*
+  // L2ResponseBypass: a plan whose D went out outside the schedule (FastHit's fast D, FillForward's forward) may have
+  // nothing left to schedule (a Get hit needing no probe and no directory write). An MSHR retires -- and the scheduler
+  // reloads a queued same-set request into it -- only in a schedule, so it then asks for one empty schedule.
+  val s_retire         = RegInit(true.B) // -  w_*
+
+  // L2EarlyAcquire8: constant-fold away the plan state when disabled.
+  val early_acq = if (params.holdSlots > 0) RegInit(false.B) else false.B
+  val ea_hold = if (params.holdSlots > 0) RegInit(false.B) else false.B
+  val ea_slot = if (params.holdSlots > 0) Reg(UInt(params.holdSlotBits.W)) else 0.U(params.holdSlotBits.W)
+  io.hold_claim := false.B
+  val victim_buffered = if (params.holdSlots > 0) RegInit(false.B) else false.B
+  if (params.holdSlots > 0) {
+    when (io.release_data_buffered) { victim_buffered := true.B }
+  }
+
+  // Dirty ProbeAckData/nested ReleaseData updates meta.dirty through the existing paths.
+  // SourceC's final accepted output-queue beat proves the old bytes are independent
+  // of the SRAM; final directory write/reload still waits for the outer ReleaseAck.
+  val evict_done = s_release && w_rprobeacklast && (!meta.dirty || victim_buffered || w_releaseack)
+  if (params.holdSlots > 0) {
+    when (ea_hold && evict_done) { ea_hold := false.B }
+  }
+  io.status.bits.hold_needed := request_valid && ea_hold && !evict_done
+  io.status.bits.hold_slot := ea_slot
+  // L2ResponseBypass (FillForward): a plain full-block A miss (AcquireBlock NtoB / NtoT, Get) waiting for its first Grant
+  // beat, whose D is still to be sent and that needs no probe ack, may have its GrantData forwarded by SinkD
+  val fwd_req = request.prio(0) && !request.control.flush && !request.control.invalidate &&
+                request.offset === 0.U && request.size === log2Ceil(params.cache.blockBytes).U &&
+                ((request.opcode === AcquireBlock && (request.param === NtoB || request.param === NtoT)) ||
+                 request.opcode === Get)
+  io.status.bits.fwd_ok     := params.micro.fillForward.B && request_valid && meta_valid && !meta.hit && fwd_req &&
+                               s_acquire && !w_grantfirst && !s_execute && w_pprobeack
+  io.status.bits.fwd_opcode := Mux(request.opcode === Get, AccessAckData, GrantData)
+  io.status.bits.fwd_param  := request.param
+  io.status.bits.fwd_size   := request.size
+  io.status.bits.fwd_source := request.source
 
   // [1]: We cannot issue outer Acquire while holding blockB (=> outA can stall)
   // However, inB and outC are higher priority than outB, so s_release and s_pprobe
   // may be safely issued while blockB. Thus we must NOT try to schedule the
   // potentially stuck s_acquire with either of them (scheduler is all or none).
+  // The early-acquire exception below is restricted to last-level caches without outer B.
 
   // Meta-data that we discover underway
   val sink = Reg(UInt(params.outer.bundle.sinkBits.W))
@@ -171,6 +236,13 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   // own inner probes. Thus every probe wakes exactly one MSHR.
   io.status.bits.blockC := !meta_valid
   io.status.bits.nestC  := meta_valid && (!w_rprobeackfirst || !w_pprobeackfirst || !w_grantfirst)
+  io.status.bits.is_hint := request.opcode === Hint
+  io.status.bits.is_prefetch.foreach(_ := request.isPrefetch)
+  // TMA: true only when the outer Acquire has actually been sent (s_acquire done)
+  // AND we have not yet received the first Grant beat (!w_grantfirst).
+  // Excludes pre-acquire setup time (eviction, inner probes).
+  // Includes permission-upgrade Acquires (BRANCH→needT), not just true misses.
+  io.status.bits.waiting_on_grant := !w_grantfirst && s_acquire
   // The w_grantfirst in nestC is necessary to deal with:
   //   acquire waiting for grant, inner release gets queued, outer probe -> inner probe -> deadlock
   // ... this is possible because the release+probe can be for same set, but different tag
@@ -181,7 +253,7 @@ class MSHR(params: InclusiveCacheParameters) extends Module
 
   // Scheduler requests
   val no_wait = w_rprobeacklast && w_releaseack && w_grantlast && w_pprobeacklast && w_grantack
-  io.schedule.bits.a.valid := !s_acquire && s_release && s_pprobe
+  io.schedule.bits.a.valid := !s_acquire && s_pprobe && (s_release || early_acq)
   io.schedule.bits.b.valid := !s_rprobe || !s_pprobe
   io.schedule.bits.c.valid := (!s_release && w_rprobeackfirst && !request.control.invalidate) || (!s_probeack && w_pprobeackfirst)
   io.schedule.bits.d.valid := !s_execute && w_pprobeack && w_grant
@@ -191,20 +263,21 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   io.schedule.bits.reload := no_wait
   io.schedule.valid := io.schedule.bits.a.valid || io.schedule.bits.b.valid || io.schedule.bits.c.valid ||
                        io.schedule.bits.d.valid || io.schedule.bits.e.valid || io.schedule.bits.x.valid ||
-                       io.schedule.bits.dir.valid
+                       io.schedule.bits.dir.valid || (!s_retire && no_wait)
 
   // Schedule completions
   when (io.schedule.ready) {
                                                             s_rprobe     := true.B
     when (w_rprobeackfirst)                               { s_release    := true.B }
                                                             s_pprobe     := true.B
-    when (s_release && s_pprobe)                          { s_acquire    := true.B }
+    when ((s_release || early_acq) && s_pprobe)           { s_acquire    := true.B }
     when (w_releaseack && !request.control.invalidate)    { s_flush      := true.B }
     when (w_rprobeackfirst && request.control.invalidate) { s_flush      := true.B } // Invalidate only requires probe ack back
     when (w_pprobeackfirst)                               { s_probeack   := true.B }
     when (w_grantfirst)                                   { s_grantack   := true.B }
     when (w_pprobeack && w_grant)                         { s_execute    := true.B }
     when (no_wait)                                        { s_writeback  := true.B }
+    when (no_wait)                                        { s_retire     := true.B }
     // Await the next operation
     when (no_wait) {
       request_valid := false.B
@@ -304,11 +377,14 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   io.schedule.bits.d.bits.sink    := 0.U
   io.schedule.bits.d.bits.way     := meta.way
   io.schedule.bits.d.bits.bad     := bad_grant
+  io.schedule.bits.d.bits.promote := false.B // L2ResponseBypass: param already carries the promotion here
   io.schedule.bits.e.bits.sink    := sink
   io.schedule.bits.x.bits.fail    := false.B
   io.schedule.bits.dir.bits.set   := request.set
   io.schedule.bits.dir.bits.way   := meta.way
   io.schedule.bits.dir.bits.data  := Mux(!s_release, invalid, WireInit(new DirectoryEntry(params), init = final_meta_writeback))
+  io.schedule.bits.dirNewLine     := !s_release || !meta.hit
+  io.schedule.bits.dirOldTag      := meta.tag
 
   // Coverage of state transitions
   def cacheState(entry: DirectoryEntry, hit: Bool) = {
@@ -503,8 +579,15 @@ class MSHR(params: InclusiveCacheParameters) extends Module
 
   // Bootstrap new requests
   val allocate_as_full = WireInit(new FullRequest(params), init = io.allocate.bits)
-  val new_meta = Mux(io.allocate.valid && io.allocate.bits.repeat, final_meta_writeback, io.directory.bits)
-  val new_request = Mux(io.allocate.valid, allocate_as_full, request)
+  // TimingL2FastPop: the plan's repeat case and its request come from the scheduler's clean strobe; a directory result
+  // never meets an allocation (asserted below), so the plan's new_request is the request register then
+  val alloc_repeat = io.allocate_repeat.getOrElse(io.allocate.valid && io.allocate.bits.repeat)
+  val new_meta = Mux(alloc_repeat, final_meta_writeback, io.directory.bits)
+  val new_request = Mux(if (params.micro.requestFastPop) alloc_repeat else io.allocate.valid, allocate_as_full, request)
+  if (params.micro.requestFastPop) {
+    assert (alloc_repeat === (io.allocate.valid && io.allocate.bits.repeat), "TimingL2FastPop: repeat strobe != allocate.repeat")
+    assert (!(io.directory.valid && io.allocate.valid), "TimingL2FastPop: a directory result never meets an allocation")
+  }
   val new_needT = needT(new_request.opcode, new_request.param)
   val new_clientBit = params.clientBit(new_request.source)
   val new_skipProbe = Mux(skipProbeN(new_request.opcode, params.cache.hintsSkipProbe), new_clientBit, 0.U)
@@ -537,7 +620,7 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   }
 
   // Create execution plan
-  when (io.directory.valid || (io.allocate.valid && io.allocate.bits.repeat)) {
+  when (io.directory.valid || alloc_repeat) {
     meta_valid := true.B
     meta := new_meta
     probes_done := 0.U
@@ -545,6 +628,11 @@ class MSHR(params: InclusiveCacheParameters) extends Module
     probes_noT := false.B
     gotT := false.B
     bad_grant := false.B
+    if (params.holdSlots > 0) {
+      early_acq := false.B
+      ea_hold := false.B
+      victim_buffered := false.B
+    }
 
     // These should already be either true or turning true
     // We clear them here explicitly to simplify the mux tree
@@ -567,6 +655,7 @@ class MSHR(params: InclusiveCacheParameters) extends Module
     s_execute        := true.B
     w_grantack       := true.B
     s_writeback      := true.B
+    s_retire         := true.B
 
     // For C channel requests (ie: Release[Data])
     when (new_request.prio(2) && (!params.firstLevel).B) {
@@ -603,11 +692,30 @@ class MSHR(params: InclusiveCacheParameters) extends Module
     }
     // For A channel requests
     .otherwise { // new_request.prio(0) && !new_request.control
-      s_execute := false.B
+      // L2PageAhead: an internal prefetch (a Hint) sends no D -- s_execute is done -- and its plan retires in a schedule
+      // of its own, as FastHit's do (a prefetch hit has nothing else to schedule). A miss evicts and fills like a Hint.
+      s_execute := new_request.isPrefetch
+      if (params.micro.pageAhead.isDefined) { when (new_request.isPrefetch) { s_retire := false.B } }
       // Do we need an eviction?
       when (!new_meta.hit && new_meta.state =/= INVALID) {
         s_release := false.B
         w_releaseack := false.B
+        // A fresh ordinary A miss can overlap victim eviction. Dirty victims and
+        // victims with clients both require a reserved Grant hold; only clean victims
+        // without clients can bypass without one. No slot means serialized fallback.
+        if (params.holdSlots > 0 && !params.micro.requestHeadCache) {
+          when (io.directory.valid && new_request.prio(0) &&
+                !new_request.control.flush && !new_request.control.invalidate) {
+            when (!new_meta.clients.orR && !new_meta.dirty) {
+              early_acq := true.B
+            } .elsewhen (io.hold_avail && notPrefetch(new_request)) { // L2PageAhead: a prefetch never holds a slot
+              early_acq := true.B
+              ea_hold := true.B
+              ea_slot := io.hold_free_slot
+              io.hold_claim := true.B
+            }
+          }
+        }
         // Do we need to shoot-down inner caches?
         when ((!params.firstLevel).B & (new_meta.clients =/= 0.U)) {
           s_rprobe := false.B
@@ -624,10 +732,10 @@ class MSHR(params: InclusiveCacheParameters) extends Module
         s_grantack := false.B
         s_writeback := false.B
       }
-      // Do we need a probe?
+      // Do we need a probe? (L2PageAhead: an internal prefetch never probes; on a hit it does nothing)
       when ((!params.firstLevel).B && (new_meta.hit &&
             (new_needT || new_meta.state === TRUNK) &&
-            (new_meta.clients & ~new_skipProbe) =/= 0.U)) {
+            (new_meta.clients & ~new_skipProbe) =/= 0.U) && notPrefetch(new_request)) {
         s_pprobe := false.B
         w_pprobeackfirst := false.B
         w_pprobeacklast := false.B
@@ -645,4 +753,46 @@ class MSHR(params: InclusiveCacheParameters) extends Module
       }
     }
   }
+
+  // Timing (requestHeadCache, WithBoomTimingL2RequestHead): the same early-acquire plan as above, from registered inputs.
+  // It is made only on a fresh directory result, and an MSHR waiting for its directory result is never scheduled or
+  // allocated in that cycle (its plan is pending, so it has nothing to schedule), so new_request is request and new_meta
+  // is the directory result here. Reading them directly keeps hold_claim -- and the scheduler's Grant-hold registers --
+  // off the allocation path (request ListBuffer -> repeat compare -> new_request / new_meta muxes). Placed after the plan
+  // block, so it wins over its early_acq / ea_hold resets as the nested version did.
+  if (params.holdSlots > 0 && params.micro.requestHeadCache) {
+    assert (!(io.directory.valid && io.allocate.valid), "MSHR: a directory result never meets an allocation")
+    val d = io.directory.bits
+    when (io.directory.valid && request.prio(0) && !request.control.flush && !request.control.invalidate &&
+          !d.hit && d.state =/= INVALID) {
+      when (!d.clients.orR && !d.dirty) {
+        early_acq := true.B
+      } .elsewhen (io.hold_avail && notPrefetch(request)) { // L2PageAhead: a prefetch never holds a slot
+        early_acq := true.B
+        ea_hold := true.B
+        ea_slot := io.hold_free_slot
+        io.hold_claim := true.B
+      }
+    }
+  }
+
+  // L2ResponseBypass: last connects, after the plan block (which clears s_execute for a fresh A plan) and the
+  // requestHeadCache block. FastHit sends the D of a fresh plan in its directory-result cycle; FillForward forwards a
+  // miss's GrantData as it arrives (fwd_ok needs a miss, FastHit a hit: never both for one plan).
+  when (io.fast_taken) { s_execute := true.B; s_retire := false.B }
+  when (io.fwd_taken)  { s_execute := true.B; s_retire := false.B }
+  // Every plan keeps a schedule pending until the one that retires it: a held plan with nothing to wait for and
+  // nothing to schedule would never retire, and its set's queued requests would wait forever.
+  assert(!(request_valid && meta_valid && no_wait && !io.schedule.valid), "MSHR: a finished plan must retire")
+  assert(!io.fast_taken || io.directory.valid, "FastHit: D sent without a directory result")
+  assert(!io.fwd_taken || io.status.bits.fwd_ok, "FillForward: a forward this MSHR did not offer")
+  // L2PageAhead: an internal prefetch sends no D, never probes for its own line (only a victim's clients) and never
+  // claims a Grant hold
+  if (params.micro.pageAhead.isDefined) {
+    assert(!(request_valid && request.isPrefetch && io.schedule.valid && io.schedule.bits.d.valid),
+      "L2PageAhead: an internal prefetch scheduled a D")
+    assert(!(request_valid && request.isPrefetch && meta_valid && !s_pprobe), "L2PageAhead: an internal prefetch probes")
+    assert(!(io.hold_claim && request.isPrefetch), "L2PageAhead: an internal prefetch claimed a Grant hold")
+  }
+
 }

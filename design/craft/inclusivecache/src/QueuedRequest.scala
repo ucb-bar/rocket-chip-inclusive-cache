@@ -25,6 +25,8 @@ class QueuedRequest(params: InclusiveCacheParameters) extends InclusiveCacheBund
   val control = new Bundle {
     val flush      = Bool()
     val invalidate = Bool()
+    // L2PageAhead: an internal prefetch (SinkX; a Hint PREFETCH_READ): no D, no probe, no Grant hold; on a hit nothing
+    val prefetch   = if (params.micro.pageAhead.isDefined) Some(Bool()) else None
   }
   val opcode = UInt(3.W)
   val param  = UInt(3.W)
@@ -33,6 +35,9 @@ class QueuedRequest(params: InclusiveCacheParameters) extends InclusiveCacheBund
   val tag    = UInt(params.tagBits.W)
   val offset = UInt(params.offsetBits.W)
   val put    = UInt(params.putBits.W)
+
+  // L2PageAhead: false.B without the engine (no hardware)
+  def isPrefetch: Bool = control.prefetch.getOrElse(false.B)
 }
 
 class FullRequest(params: InclusiveCacheParameters) extends QueuedRequest(params)

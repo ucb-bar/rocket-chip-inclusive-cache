@@ -86,6 +86,7 @@ class SinkA(params: InclusiveCacheParameters) extends Module
   io.req.bits.prio               := VecInit(1.U(3.W).asBools)
   io.req.bits.control.flush      := false.B
   io.req.bits.control.invalidate := false.B
+  io.req.bits.control.prefetch.foreach(_ := false.B) // L2PageAhead: only SinkX makes internal prefetches
   io.req.bits.opcode             := a.bits.opcode
   io.req.bits.param              := a.bits.param
   io.req.bits.size               := a.bits.size

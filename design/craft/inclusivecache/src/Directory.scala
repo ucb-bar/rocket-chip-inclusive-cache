@@ -51,6 +51,7 @@ class DirectoryResult(params: InclusiveCacheParameters) extends DirectoryEntry(p
 {
   val hit = Bool()
   val way = UInt(params.wayBits.W)
+  val quash = Bool() // L2ResponseBypass (FastHit): the result went through the write bypass (setQuash); no fast path
 }
 
 class Directory(params: InclusiveCacheParameters) extends Module
@@ -60,6 +61,13 @@ class Directory(params: InclusiveCacheParameters) extends Module
     val read   = Flipped(Valid(new DirectoryRead(params))) // sees same-cycle write
     val result = Valid(new DirectoryResult(params))
     val ready  = Bool() // reset complete; can enable access
+    // L2HintDuelRRIP: the replacer's victim way, with the result (replaces the LFSR choice)
+    val rripVictim = if (params.micro.rrip.isDefined) Some(Input(UInt(params.wayBits.W))) else None
+    // TimingL2SelCopy (FastHit): the scheduler's fast-hit candidate (registers: NtoT need, requester's client bit) and
+    // whether the result is a fast hit for it (not quashed, a hit way needing no BRANCH upgrade and no probe)
+    val fastNeedT = if (params.micro.fastHit && params.micro.schedSelCopy) Some(Input(Bool())) else None
+    val fastBit   = if (params.micro.fastHit && params.micro.schedSelCopy) Some(Input(UInt(params.clientBits.W))) else None
+    val fastOk    = if (params.micro.fastHit && params.micro.schedSelCopy) Some(Output(Bool())) else None
   })
 
   val codeBits = new DirectoryEntry(params).getWidth
@@ -112,15 +120,21 @@ class Directory(params: InclusiveCacheParameters) extends Module
   val set = params.dirReg(RegEnable(io.read.bits.set, ren), ren1)
 
   // Compute the victim way in case of an evicition
-  val victimLFSR = random.LFSR(width = 16, params.dirReg(ren))(InclusiveCacheParameters.lfsrBits-1, 0)
-  val victimSums = Seq.tabulate(params.cache.ways) { i => ((1 << InclusiveCacheParameters.lfsrBits)*i / params.cache.ways).U }
-  val victimLTE  = Cat(victimSums.map { _ <= victimLFSR }.reverse)
-  val victimSimp = Cat(0.U(1.W), victimLTE(params.cache.ways-1, 1), 1.U(1.W))
-  val victimWayOH = victimSimp(params.cache.ways-1,0) & ~(victimSimp >> 1)
-  val victimWay = OHToUInt(victimWayOH)
-  assert (!ren2 || victimLTE(0) === 1.U)
-  assert (!ren2 || ((victimSimp >> 1) & ~victimSimp) === 0.U) // monotone
-  assert (!ren2 || PopCount(victimWayOH) === 1.U)
+  // L2HintDuelRRIP: the replacer's victim (its stored per-set victim, or a reload's held-row choice) instead of the
+  // LFSR; everything below (hits, write bypass, result muxing) is unchanged
+  val (victimWayOH, victimWay) = io.rripVictim match {
+    case Some(v) => (UIntToOH(v, params.cache.ways), v)
+    case None =>
+      val victimLFSR = random.LFSR(width = 16, params.dirReg(ren))(InclusiveCacheParameters.lfsrBits-1, 0)
+      val victimSums = Seq.tabulate(params.cache.ways) { i => ((1 << InclusiveCacheParameters.lfsrBits)*i / params.cache.ways).U }
+      val victimLTE  = Cat(victimSums.map { _ <= victimLFSR }.reverse)
+      val victimSimp = Cat(0.U(1.W), victimLTE(params.cache.ways-1, 1), 1.U(1.W))
+      val lfsrWayOH = victimSimp(params.cache.ways-1,0) & ~(victimSimp >> 1)
+      assert (!ren2 || victimLTE(0) === 1.U)
+      assert (!ren2 || ((victimSimp >> 1) & ~victimSimp) === 0.U) // monotone
+      assert (!ren2 || PopCount(lfsrWayOH) === 1.U)
+      (lfsrWayOH, OHToUInt(lfsrWayOH))
+  }
 
   val setQuash = bypass_valid && bypass.set === set
   val tagMatch = bypass.data.tag === tag
@@ -136,6 +150,18 @@ class Directory(params: InclusiveCacheParameters) extends Module
   io.result.bits.viewAsSupertype(chiselTypeOf(bypass.data)) := Mux(hit, Mux1H(hits, ways), Mux(setQuash && (tagMatch || wayMatch), bypass.data, Mux1H(victimWayOH, ways)))
   io.result.bits.hit := hit || (setQuash && tagMatch && bypass.data.state =/= INVALID)
   io.result.bits.way := Mux(hit, OHToUInt(hits), Mux(setQuash && tagMatch, bypass.way, victimWay))
+  io.result.bits.quash := setQuash
+
+  // TimingL2SelCopy (FastHit): the fast-hit test per way beside its tag compare, ORed (a tag hits one way at most, so
+  // this is the test on Mux1H(hits, ways) with !quash); the hit way's state / clients select is off this path
+  io.fastOk.foreach { ok =>
+    val needT = io.fastNeedT.get
+    val bit   = io.fastBit.get
+    ok := !setQuash && ways.map { w =>
+      w.tag === tag && w.state =/= INVALID && !(w.state === BRANCH && needT) &&
+      !((needT || w.state === TRUNK) && (w.clients & ~bit) =/= 0.U)
+    }.reduce(_||_)
+  }
 
   params.ccover(ren2 && setQuash && tagMatch, "DIRECTORY_HIT_BYPASS", "Bypassing write to a directory hit")
   params.ccover(ren2 && setQuash && !tagMatch && wayMatch, "DIRECTORY_EVICT_BYPASS", "Bypassing a write to a directory eviction")

@@ -37,6 +37,8 @@ class SourceC(params: InclusiveCacheParameters) extends Module
   val io = IO(new Bundle {
     val req = Flipped(Decoupled(new SourceCRequest(params)))
     val c = Decoupled(new TLBundleC(params.outer.bundle))
+    // L2EarlyAcquire: last dirty-victim beat has left BankedStore and entered our C queue.
+    val release_data_buffered = Output(Valid(UInt(params.outer.bundle.sourceBits.W)))
     // BankedStore port
     val bs_adr = Decoupled(new BankedStoreOuterAddress(params))
     val bs_dat = Flipped(new BankedStoreOuterDecoded(params))
@@ -66,18 +68,25 @@ class SourceC(params: InclusiveCacheParameters) extends Module
   val busy = RegInit(false.B)
   val beat = RegInit(0.U(params.outerBeatBits.W))
   val last = if (params.cache.blockBytes == params.outer.manager.beatBytes) true.B else (beat === ~(0.U(params.outerBeatBits.W)))
-  val req  = Mux(!busy, io.req.bits, RegEnable(io.req.bits, !busy && io.req.valid))
-  val want_data = busy || (io.req.valid && room && io.req.bits.dirty)
+  val req_r = RegEnable(io.req.bits, !busy && io.req.valid)
+  val req  = Mux(!busy, io.req.bits, req_r)
+  // TimingL2SourceCReg (sourceCReg): a dirty request is only accepted in its request cycle (busy, req_r); its first
+  // BankedStore read and the SourceD eviction hazard check start the cycle after, from req_r. The scheduler's MSHR
+  // select then no longer reaches the BankedStore arbitration (SourceC outranks SinkD's refill writes there) or
+  // SourceD's compare. Each dirty eviction (ReleaseData / ProbeAckData) leaves one cycle later; clean ones are unchanged.
+  val regFirst = params.micro.sourceCReg
+  val want_data = if (regFirst) busy else busy || (io.req.valid && room && io.req.bits.dirty)
+  val adr_req = if (regFirst) req_r else req
 
   io.req.ready := !busy && room
 
-  io.evict_req.set := req.set
-  io.evict_req.way := req.way
+  io.evict_req.set := adr_req.set
+  io.evict_req.way := adr_req.way
 
   io.bs_adr.valid := (beat.orR || io.evict_safe) && want_data
   io.bs_adr.bits.noop := false.B
-  io.bs_adr.bits.way  := req.way
-  io.bs_adr.bits.set  := req.set
+  io.bs_adr.bits.way  := adr_req.way
+  io.bs_adr.bits.set  := adr_req.set
   io.bs_adr.bits.beat := beat
   io.bs_adr.bits.mask := ~0.U(params.outerMaskBits.W)
 
@@ -93,7 +102,8 @@ class SourceC(params: InclusiveCacheParameters) extends Module
     }
   }
 
-  val s2_latch = Mux(want_data, io.bs_adr.fire, io.req.fire)
+  val s2_latch = if (regFirst) Mux(busy, io.bs_adr.fire, io.req.fire && !io.req.bits.dirty)
+                 else Mux(want_data, io.bs_adr.fire, io.req.fire)
   val s2_valid = RegNext(s2_latch)
   val s2_req = RegEnable(req, s2_latch)
   val s2_beat = RegEnable(beat, s2_latch)
@@ -121,4 +131,11 @@ class SourceC(params: InclusiveCacheParameters) extends Module
 
   queue.io.enq <> c
   io.c <> queue.io.deq
+
+  // Once all bytes are captured here, a refill can overwrite the victim SRAM way even
+  // if the memory-side ReleaseAck is still outstanding. Queue/dequeue backpressure
+  // cannot make SourceC read the victim again after this accepted final beat.
+  io.release_data_buffered.valid := (params.holdSlots > 0).B && c.fire && s3_last &&
+    s3_req.dirty && s3_req.opcode === TLMessages.ReleaseData
+  io.release_data_buffered.bits := s3_req.source
 }

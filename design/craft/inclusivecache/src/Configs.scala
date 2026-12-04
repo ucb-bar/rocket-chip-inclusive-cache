@@ -17,6 +17,7 @@
 
 package freechips.rocketchip.subsystem
 
+import chisel3._
 import org.chipsalliance.cde.config._
 import freechips.rocketchip.diplomacy._
 import freechips.rocketchip.tile._
@@ -44,7 +45,16 @@ case class InclusiveCacheParams(
   bufInnerInterior: InclusiveCachePortParameters = InclusiveCachePortParameters.fullC,
   bufInnerExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.flowAD,
   bufOuterInterior: InclusiveCachePortParameters = InclusiveCachePortParameters.full,
-  bufOuterExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.none)
+  bufOuterExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.none,
+  earlyAcquire: Option[L2EarlyAcquireParams] = None,
+  requestHeadCache: Boolean = false, // timing: per-queue head copy in the scheduler's request ListBuffer
+  requestFastPop: Boolean = false,   // timing: one-hot request ListBuffer pops, preselected MSHR refills, no bypass
+  rrip: Option[L2RripParams] = None, // L2HintDuelRRIP: SRRIP replacement, set-dueled Hint insertion
+  fastHit: Boolean = false,           // L2ResponseBypass: clean-hit D from the directory-result cycle
+  fillForward: Boolean = false,       // L2ResponseBypass: refill beats forwarded to the inner D
+  pageAhead: Option[L2PageAheadParams] = None, // L2PageAhead: L2-internal page-bounded tagged next-N-line prefetcher
+  schedSelCopy: Boolean = false,      // timing: per-consumer copies of the scheduler's MSHR grant; FastHit check per way
+  sourceCReg: Boolean = false)        // timing: SourceC's first dirty-victim read from its request register (+1 cycle)
 
 case object InclusiveCacheKey extends Field[InclusiveCacheParams]
 
@@ -73,21 +83,31 @@ class WithInclusiveCache(
     implicit val p = context.p
     val sbus = context.tlBusWrapperLocationMap(SBUS)
     val cbus = context.tlBusWrapperLocationMap.lift(CBUS).getOrElse(sbus)
-    val InclusiveCacheParams(
-      ways,
-      sets,
-      writeBytes,
-      portFactor,
-      memCycles,
-      physicalFilter,
-      hintsSkipProbe,
-      bankedControl,
-      ctrlAddr,
-      ctrlXType,
-      bufInnerInterior,
-      bufInnerExterior,
-      bufOuterInterior,
-      bufOuterExterior) = p(InclusiveCacheKey)
+    // InclusiveCacheParams has more than 22 fields, beyond what a Scala 2 case-class extractor can match
+    val icp = p(InclusiveCacheKey)
+    val ways = icp.ways
+    val sets = icp.sets
+    val writeBytes = icp.writeBytes
+    val portFactor = icp.portFactor
+    val memCycles = icp.memCycles
+    val physicalFilter = icp.physicalFilter
+    val hintsSkipProbe = icp.hintsSkipProbe
+    val bankedControl = icp.bankedControl
+    val ctrlAddr = icp.ctrlAddr
+    val ctrlXType = icp.ctrlXType
+    val bufInnerInterior = icp.bufInnerInterior
+    val bufInnerExterior = icp.bufInnerExterior
+    val bufOuterInterior = icp.bufOuterInterior
+    val bufOuterExterior = icp.bufOuterExterior
+    val earlyAcquire = icp.earlyAcquire
+    val requestHeadCache = icp.requestHeadCache
+    val requestFastPop = icp.requestFastPop
+    val rrip = icp.rrip
+    val fastHit = icp.fastHit
+    val fillForward = icp.fillForward
+    val pageAhead = icp.pageAhead
+    val schedSelCopy = icp.schedSelCopy
+    val sourceCReg = icp.sourceCReg
 
     val l2Ctrl = ctrlAddr.map { addr =>
       InclusiveCacheControlParameters(
@@ -108,8 +128,27 @@ class WithInclusiveCache(
         portFactor = portFactor,
         memCycles = memCycles,
         innerBuf = bufInnerInterior,
-        outerBuf = bufOuterInterior),
+        outerBuf = bufOuterInterior,
+        earlyAcquire = earlyAcquire,
+        requestHeadCache = requestHeadCache,
+        requestFastPop = requestFastPop,
+        rrip = rrip,
+        fastHit = fastHit,
+        fillForward = fillForward,
+        pageAhead = pageAhead,
+        schedSelCopy = schedSelCopy,
+        sourceCReg = sourceCReg),
       l2Ctrl))
+
+    // Expose L2 performance counters at the CoherenceManagerWrapper level
+    // via InModuleBody so they're accessible from ChipyardSubsystemModuleImp
+    val l2CountersAtWrapper = InModuleBody {
+      val counters = IO(Output(Vec(InclusiveCacheParameters.L2_NUM_COUNTERS, UInt(64.W))))
+      counters.suggestName("l2_perf_counters")
+      counters := l2.module.l2PerfCounters
+      counters
+    }
+    InclusiveCachePerfCounterRef.setCounters(l2CountersAtWrapper)
 
     def skipMMIO(x: TLClientParameters) = {
       val dcacheMMIO =

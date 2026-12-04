@@ -30,6 +30,7 @@ class SourceDRequest(params: InclusiveCacheParameters) extends FullRequest(param
   val sink = UInt(params.inner.bundle.sinkBits.W)
   val way  = UInt(params.wayBits.W)
   val bad  = Bool()
+  val promote = Bool() // L2ResponseBypass (FastHit): an NtoB hit granted toT (the MSHR path folds it into param: false)
 }
 
 class SourceDHazard(params: InclusiveCacheParameters) extends InclusiveCacheBundle(params)
@@ -66,6 +67,12 @@ class SourceD(params: InclusiveCacheParameters) extends Module
     val evict_safe = Bool()
     val grant_req  = Flipped(new SourceDHazard(params))
     val grant_safe = Bool()
+    // L2ResponseBypass (FastHit): no MSHR-path request this cycle (io.req is a fast request or nothing; early), the
+    // MSHR-path request bits (s1's bypass comparators read these, not the late directory way), and no put / release
+    // data write in s2-s4 (a fast request needs no bypass)
+    val req_fast_slot = Input(Bool())
+    val req_cmp       = Input(new SourceDRequest(params))
+    val write_quiet   = Output(Bool())
   })
 
   val beatBytes = params.inner.manager.beatBytes
@@ -220,7 +227,7 @@ class SourceD(params: InclusiveCacheParameters) extends Module
 
   d.valid := s3_valid_d
   d.bits.opcode  := Mux(s3_req.prio(0), resp_opcode(s3_req.opcode), ReleaseAck)
-  d.bits.param   := Mux(s3_req.prio(0) && s3_acq, Mux(s3_req.param =/= NtoB, toT, toB), 0.U)
+  d.bits.param   := Mux(s3_req.prio(0) && s3_acq, Mux(s3_req.param =/= NtoB || s3_req.promote, toT, toB), 0.U)
   d.bits.size    := s3_req.size
   d.bits.source  := s3_req.source
   d.bits.sink    := s3_req.sink
@@ -333,17 +340,60 @@ class SourceD(params: InclusiveCacheParameters) extends Module
   val pre_s3_5_bypass = Mux(pre_s3_5_match, MaskGen(pre_s5_req.offset, pre_s5_req.size, beatBytes, writeBytes), 0.U)
   val pre_s3_6_bypass = Mux(pre_s3_6_match, MaskGen(pre_s6_req.offset, pre_s6_req.size, beatBytes, writeBytes), 0.U)
 
-  s3_bypass_data :=
-    bypass(RegNext(pre_s3_4_bypass), atomics.io.data_out, RegNext(
-    bypass(pre_s3_5_bypass, pre_s5_dat,
-    bypass(pre_s3_6_bypass, pre_s6_dat,
-                            pre_s7_dat))))
+  // TimingL2FastPop (timing): the two bypass registers' inputs evaluated for io.bs_wadr.ready = 0 and = 1, and selected
+  // by it last (a Shannon split: the same values). bs_wadr.ready, the banked store's write grant, comes late (behind
+  // the scheduler's MSHR select and SinkD's refill writes) and reached s4_ready / retire, so the s3 / s4 latches, the
+  // pre_* selects, the three set / way / beat compares and the 256-bit bypass mux in front of these registers.
+  def bypassNext(bwr: Bool): (UInt, UInt) = {
+    val bw     = bwr || !s4_need_bs
+    val s4r    = !s3_retires || !s4_full || bw
+    val ret    = s4_full && bw
+    val s3l    = s2_valid && (!s3_full || (s4r && (!s3_valid_d || d.ready)))
+    val s4l    = s3_valid && s3_retires && s4r
+    val p3req  = Mux(s3l, s2_req,  s3_req)
+    val p4req  = Mux(s4l, s3_req,  s4_req)
+    val p5req  = Mux(ret, s4_req,  s5_req)
+    val p6req  = Mux(ret, s5_req,  s6_req)
+    val p3beat = Mux(s3l, s2_beat, s3_beat)
+    val p4beat = Mux(s4l, s3_beat, s4_beat)
+    val p5beat = Mux(ret, s4_beat, s5_beat)
+    val p6beat = Mux(ret, s5_beat, s6_beat)
+    val p5dat  = Mux(ret, atomics.io.data_out, s5_dat)
+    val p6dat  = Mux(ret, s5_dat,  s6_dat)
+    val p7dat  = Mux(ret, s6_dat,  s7_dat)
+    val p4full = s4l || (!bw && s4_full)
+    val m4 = p4req.set === p3req.set && p4req.way === p3req.way && p4beat === p3beat && p4full
+    val m5 = p5req.set === p3req.set && p5req.way === p3req.way && p5beat === p3beat
+    val m6 = p6req.set === p3req.set && p6req.way === p3req.way && p6beat === p3beat
+    val b4 = Mux(m4, MaskGen(p4req.offset, p4req.size, beatBytes, writeBytes), 0.U)
+    val b5 = Mux(m5, MaskGen(p5req.offset, p5req.size, beatBytes, writeBytes), 0.U)
+    val b6 = Mux(m6, MaskGen(p6req.offset, p6req.size, beatBytes, writeBytes), 0.U)
+    (b4, bypass(b5, p5dat, bypass(b6, p6dat, p7dat)))
+  }
+  if (params.micro.requestFastPop) {
+    val (b4_0, dat_0) = bypassNext(false.B)
+    val (b4_1, dat_1) = bypassNext(true.B)
+    s3_bypass_data :=
+      bypass(RegNext(Mux(io.bs_wadr.ready, b4_1, b4_0)), atomics.io.data_out,
+             RegNext(Mux(io.bs_wadr.ready, dat_1, dat_0)))
+  } else {
+    s3_bypass_data :=
+      bypass(RegNext(pre_s3_4_bypass), atomics.io.data_out, RegNext(
+      bypass(pre_s3_5_bypass, pre_s5_dat,
+      bypass(pre_s3_6_bypass, pre_s6_dat,
+                              pre_s7_dat))))
+  }
 
   // Detect which parts of s1 will be bypassed from later pipeline stages (s1-s4)
   // Note: we also bypass from reads ahead in the pipeline to save power
-  val s1_2_match  = s2_req.set === s1_req.set && s2_req.way === s1_req.way && s2_beat === s1_beat && s2_full && s2_retires
-  val s1_3_match  = s3_req.set === s1_req.set && s3_req.way === s1_req.way && s3_beat === s1_beat && s3_full && s3_retires
-  val s1_4_match  = s4_req.set === s1_req.set && s4_req.way === s1_req.way && s4_beat === s1_beat && s4_full
+  // L2ResponseBypass (FastHit): the comparators read the MSHR-path request (io.req_cmp; = io.req.bits without FastHit)
+  // or the registered s1 request, never a fast request's late directory way; a fast request (issued only while
+  // write_quiet) takes no bypass
+  val s1_cmp      = Mux(busy, s1_req_reg, io.req_cmp)
+  val s1_cmp_beat = (s1_cmp.offset >> log2Ceil(beatBytes)) | s1_counter
+  val s1_2_match  = s2_req.set === s1_cmp.set && s2_req.way === s1_cmp.way && s2_beat === s1_cmp_beat && s2_full && s2_retires
+  val s1_3_match  = s3_req.set === s1_cmp.set && s3_req.way === s1_cmp.way && s3_beat === s1_cmp_beat && s3_full && s3_retires
+  val s1_4_match  = s4_req.set === s1_cmp.set && s4_req.way === s1_cmp.way && s4_beat === s1_cmp_beat && s4_full
 
   for (i <- 0 until 8) {
     val cover = 1.U
@@ -357,7 +407,9 @@ class SourceD(params: InclusiveCacheParameters) extends Module
   val s1_3_bypass = Mux(s1_3_match, MaskGen(s3_req.offset, s3_req.size, beatBytes, writeBytes), 0.U)
   val s1_4_bypass = Mux(s1_4_match, MaskGen(s4_req.offset, s4_req.size, beatBytes, writeBytes), 0.U)
 
-  s1_x_bypass := s1_2_bypass | s1_3_bypass | s1_4_bypass
+  s1_x_bypass := (if (params.micro.fastHit) Mux(!busy && io.req_fast_slot, 0.U, s1_2_bypass | s1_3_bypass | s1_4_bypass)
+                  else s1_2_bypass | s1_3_bypass | s1_4_bypass)
+  io.write_quiet := !(s2_full && s2_need_pb) && !(s3_full && s3_need_pb) && !(s4_full && s4_need_pb)
 
   ////////////////////////////////////// HAZARDS //////////////////////////////////////
 

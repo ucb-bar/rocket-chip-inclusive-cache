@@ -147,7 +147,6 @@ class InclusiveCache(
       scheduler.io.req.bits.invalidate := false.B
       scheduler.io.resp.ready := true.B
 
-
       // Fix-up the missing addresses. We do this here so that the Scheduler can be
       // deduplicated by Firrtl to make hierarchical place-and-route easier.
       out.a.bits.address := params.restoreAddress(scheduler.io.out.a.bits.address)
@@ -180,6 +179,55 @@ class InclusiveCache(
       }}
     }
 
+    // L2PageAhead (struct design, l2): one engine for all the banks (consecutive lines live in different banks). Each
+    // bank's registered training event (tag, set) is restored to its physical line address here, as the outer A /
+    // inner B / outer C addresses are above (so the schedulers stay identical for deduplication); each prefetch goes
+    // to the bank whose managers contain it (the flush path's test) through that scheduler's own pfReq port into
+    // SinkX's prefetch queue. The control port's flush commands keep sched.io.req, SinkX's flush queue and their
+    // priority over prefetches.
+    micro.pageAhead.foreach { pa =>
+      require (mods.size * pa.maxInflightPerBank <= 22,
+        s"L2PageAhead: ${mods.size} banks x ${pa.maxInflightPerBank} in-flight prefetches exceed 22")
+      val bankParams = (node.in zip node.out).map { case ((_, edgeIn), (_, edgeOut)) =>
+        InclusiveCacheParameters(cache, micro, !ctrls.isEmpty, edgeIn, edgeOut)
+      }
+      val engine = Module(new L2PageAhead(pa, mods.size, node.in.head._2.bundle.addressBits, cache.blockBytes,
+        node.edges.in.map(_.manager.managers.flatMap(_.address))))
+      mods.zip(bankParams).zipWithIndex.foreach { case ((sched, bp), b) =>
+        val t = sched.io.pfTrain.get
+        engine.io.train(b).valid := t.valid
+        engine.io.train(b).bits  := bp.restoreAddress(bp.expandAddress(t.bits.tag, t.bits.set, 0.U))
+        engine.io.fills(b)       := sched.io.pfFills.get
+        engine.io.uses(b)        := sched.io.pfUses.get
+        sched.io.pfReq.get <> engine.io.pf(b)
+      }
+    }
+
+    // Expose aggregated L2 performance counters (summed across all banks)
+    val l2PerfCounters = IO(Output(Vec(InclusiveCacheParameters.L2_NUM_COUNTERS, UInt(64.W))))
+    if (mods.size == 1) {
+      l2PerfCounters := mods.head.io.l2Counters
+    } else {
+      for (i <- 0 until InclusiveCacheParameters.L2_NUM_COUNTERS) {
+        l2PerfCounters(i) := mods.map(_.io.l2Counters(i)).reduce(_ +& _)
+      }
+    }
+
     def json = s"""{"banks":[${mods.map(_.json).mkString(",")}]}"""
   }
+}
+
+/** Mutable reference for cross-module L2 counter wiring.
+  * Stores a ModuleValue that provides L2 performance counters at the
+  * CoherenceManagerWrapper module level (direct child of subsystem).
+  * Set during WithInclusiveCache elaboration via InModuleBody,
+  * read by ChipyardSubsystemModuleImp to wire TMA counters to BoomTiles.
+  * Safe because Chisel elaboration is single-threaded.
+  */
+object InclusiveCachePerfCounterRef {
+  import org.chipsalliance.diplomacy.lazymodule.ModuleValue
+  private var _counters: Option[ModuleValue[Vec[UInt]]] = None
+  def setCounters(c: ModuleValue[Vec[UInt]]): Unit = { _counters = Some(c) }
+  def counters: Option[ModuleValue[Vec[UInt]]] = _counters
+  def clear(): Unit = { _counters = None }
 }
