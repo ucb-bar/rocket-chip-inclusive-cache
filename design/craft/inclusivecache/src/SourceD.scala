@@ -319,31 +319,11 @@ class SourceD(params: InclusiveCacheParameters) extends Module
   ////////////////////////////////////// BYPASSS //////////////////////////////////////
 
   // Manually retime this circuit to pull a register stage forward
-  val pre_s3_req  = Mux(s3_latch, s2_req,  s3_req)
-  val pre_s4_req  = Mux(s4_latch, s3_req,  s4_req)
-  val pre_s5_req  = Mux(retire,   s4_req,  s5_req)
-  val pre_s6_req  = Mux(retire,   s5_req,  s6_req)
-  val pre_s3_beat = Mux(s3_latch, s2_beat, s3_beat)
-  val pre_s4_beat = Mux(s4_latch, s3_beat, s4_beat)
-  val pre_s5_beat = Mux(retire,   s4_beat, s5_beat)
-  val pre_s6_beat = Mux(retire,   s5_beat, s6_beat)
-  val pre_s5_dat  = Mux(retire,   atomics.io.data_out, s5_dat)
-  val pre_s6_dat  = Mux(retire,   s5_dat,  s6_dat)
-  val pre_s7_dat  = Mux(retire,   s6_dat,  s7_dat)
-  val pre_s4_full = s4_latch || (!(io.bs_wadr.ready || !s4_need_bs) && s4_full)
-
-  val pre_s3_4_match  = pre_s4_req.set === pre_s3_req.set && pre_s4_req.way === pre_s3_req.way && pre_s4_beat === pre_s3_beat && pre_s4_full
-  val pre_s3_5_match  = pre_s5_req.set === pre_s3_req.set && pre_s5_req.way === pre_s3_req.way && pre_s5_beat === pre_s3_beat
-  val pre_s3_6_match  = pre_s6_req.set === pre_s3_req.set && pre_s6_req.way === pre_s3_req.way && pre_s6_beat === pre_s3_beat
-
-  val pre_s3_4_bypass = Mux(pre_s3_4_match, MaskGen(pre_s4_req.offset, pre_s4_req.size, beatBytes, writeBytes), 0.U)
-  val pre_s3_5_bypass = Mux(pre_s3_5_match, MaskGen(pre_s5_req.offset, pre_s5_req.size, beatBytes, writeBytes), 0.U)
-  val pre_s3_6_bypass = Mux(pre_s3_6_match, MaskGen(pre_s6_req.offset, pre_s6_req.size, beatBytes, writeBytes), 0.U)
-
   // TimingL2FastPop (timing): the two bypass registers' inputs evaluated for io.bs_wadr.ready = 0 and = 1, and selected
   // by it last (a Shannon split: the same values). bs_wadr.ready, the banked store's write grant, comes late (behind
-  // the scheduler's MSHR select and SinkD's refill writes) and reached s4_ready / retire, so the s3 / s4 latches, the
-  // pre_* selects, the three set / way / beat compares and the 256-bit bypass mux in front of these registers.
+  // the scheduler's MSHR select and SinkD's refill writes) and, through s4_ready / retire, would otherwise lead the
+  // s3 / s4 latches, the p* selects, the three set / way / beat compares and the 256-bit bypass mux in front of these
+  // registers.
   def bypassNext(bwr: Bool): (UInt, UInt) = {
     val bw     = bwr || !s4_need_bs
     val s4r    = !s3_retires || !s4_full || bw
@@ -370,19 +350,11 @@ class SourceD(params: InclusiveCacheParameters) extends Module
     val b6 = Mux(m6, MaskGen(p6req.offset, p6req.size, beatBytes, writeBytes), 0.U)
     (b4, bypass(b5, p5dat, bypass(b6, p6dat, p7dat)))
   }
-  if (params.micro.requestFastPop) {
-    val (b4_0, dat_0) = bypassNext(false.B)
-    val (b4_1, dat_1) = bypassNext(true.B)
-    s3_bypass_data :=
-      bypass(RegNext(Mux(io.bs_wadr.ready, b4_1, b4_0)), atomics.io.data_out,
-             RegNext(Mux(io.bs_wadr.ready, dat_1, dat_0)))
-  } else {
-    s3_bypass_data :=
-      bypass(RegNext(pre_s3_4_bypass), atomics.io.data_out, RegNext(
-      bypass(pre_s3_5_bypass, pre_s5_dat,
-      bypass(pre_s3_6_bypass, pre_s6_dat,
-                              pre_s7_dat))))
-  }
+  val (b4_0, dat_0) = bypassNext(false.B)
+  val (b4_1, dat_1) = bypassNext(true.B)
+  s3_bypass_data :=
+    bypass(RegNext(Mux(io.bs_wadr.ready, b4_1, b4_0)), atomics.io.data_out,
+           RegNext(Mux(io.bs_wadr.ready, dat_1, dat_0)))
 
   // Detect which parts of s1 will be bypassed from later pipeline stages (s1-s4)
   // Note: we also bypass from reads ahead in the pipeline to save power

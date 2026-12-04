@@ -242,7 +242,7 @@ class PrefetchUseTracker(params: InclusiveCacheParameters, nMSHRs: Int) extends 
   for (i <- 0 until nMSHRs) {
     when (io.lookup.valid && lk.mshr(i)) { held(i) := lkNext }
     when ((io.write.valid || io.repeat.valid) && io.sel(i)) {
-      held(i) := (if (params.micro.requestFastPop) applyWriteRepeat(held(i)) else afterRepeat)
+      held(i) := applyWriteRepeat(held(i))
     }
   }
   // One write port: the reset wipe, then MSHR write-backs

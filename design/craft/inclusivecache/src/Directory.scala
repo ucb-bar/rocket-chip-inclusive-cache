@@ -65,9 +65,9 @@ class Directory(params: InclusiveCacheParameters) extends Module
     val rripVictim = if (params.micro.rrip.isDefined) Some(Input(UInt(params.wayBits.W))) else None
     // TimingL2SelCopy (FastHit): the scheduler's fast-hit candidate (registers: NtoT need, requester's client bit) and
     // whether the result is a fast hit for it (not quashed, a hit way needing no BRANCH upgrade and no probe)
-    val fastNeedT = if (params.micro.fastHit && params.micro.schedSelCopy) Some(Input(Bool())) else None
-    val fastBit   = if (params.micro.fastHit && params.micro.schedSelCopy) Some(Input(UInt(params.clientBits.W))) else None
-    val fastOk    = if (params.micro.fastHit && params.micro.schedSelCopy) Some(Output(Bool())) else None
+    val fastNeedT = if (params.micro.fastHit) Some(Input(Bool())) else None
+    val fastBit   = if (params.micro.fastHit) Some(Input(UInt(params.clientBits.W))) else None
+    val fastOk    = if (params.micro.fastHit) Some(Output(Bool())) else None
   })
 
   val codeBits = new DirectoryEntry(params).getWidth

@@ -117,7 +117,7 @@ class MSHR(params: InclusiveCacheParameters) extends Module
     val fwd_taken  = Input(Bool())
     // TimingL2FastPop: the scheduler's repeat-reload strobe (this MSHR is scheduled, reloads, and its preselected refill
     // has its tag), equal to allocate.valid && allocate.bits.repeat without the new-request allocation terms
-    val allocate_repeat = if (params.micro.requestFastPop) Some(Input(Bool())) else None
+    val allocate_repeat = Some(Input(Bool()))
   })
 
   val request_valid = RegInit(false.B)
@@ -583,11 +583,9 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   // never meets an allocation (asserted below), so the plan's new_request is the request register then
   val alloc_repeat = io.allocate_repeat.getOrElse(io.allocate.valid && io.allocate.bits.repeat)
   val new_meta = Mux(alloc_repeat, final_meta_writeback, io.directory.bits)
-  val new_request = Mux(if (params.micro.requestFastPop) alloc_repeat else io.allocate.valid, allocate_as_full, request)
-  if (params.micro.requestFastPop) {
-    assert (alloc_repeat === (io.allocate.valid && io.allocate.bits.repeat), "TimingL2FastPop: repeat strobe != allocate.repeat")
-    assert (!(io.directory.valid && io.allocate.valid), "TimingL2FastPop: a directory result never meets an allocation")
-  }
+  val new_request = Mux(alloc_repeat, allocate_as_full, request)
+  assert (alloc_repeat === (io.allocate.valid && io.allocate.bits.repeat), "TimingL2FastPop: repeat strobe != allocate.repeat")
+  assert (!(io.directory.valid && io.allocate.valid), "TimingL2FastPop: a directory result never meets an allocation")
   val new_needT = needT(new_request.opcode, new_request.param)
   val new_clientBit = params.clientBit(new_request.source)
   val new_skipProbe = Mux(skipProbeN(new_request.opcode, params.cache.hintsSkipProbe), new_clientBit, 0.U)
@@ -700,22 +698,6 @@ class MSHR(params: InclusiveCacheParameters) extends Module
       when (!new_meta.hit && new_meta.state =/= INVALID) {
         s_release := false.B
         w_releaseack := false.B
-        // A fresh ordinary A miss can overlap victim eviction. Dirty victims and
-        // victims with clients both require a reserved Grant hold; only clean victims
-        // without clients can bypass without one. No slot means serialized fallback.
-        if (params.holdSlots > 0 && !params.micro.requestHeadCache) {
-          when (io.directory.valid && new_request.prio(0) &&
-                !new_request.control.flush && !new_request.control.invalidate) {
-            when (!new_meta.clients.orR && !new_meta.dirty) {
-              early_acq := true.B
-            } .elsewhen (io.hold_avail && notPrefetch(new_request)) { // L2PageAhead: a prefetch never holds a slot
-              early_acq := true.B
-              ea_hold := true.B
-              ea_slot := io.hold_free_slot
-              io.hold_claim := true.B
-            }
-          }
-        }
         // Do we need to shoot-down inner caches?
         when ((!params.firstLevel).B & (new_meta.clients =/= 0.U)) {
           s_rprobe := false.B
@@ -754,13 +736,16 @@ class MSHR(params: InclusiveCacheParameters) extends Module
     }
   }
 
-  // Timing (requestHeadCache, WithBoomTimingL2RequestHead): the same early-acquire plan as above, from registered inputs.
+  // A fresh ordinary A miss can overlap victim eviction. Dirty victims and
+  // victims with clients both require a reserved Grant hold; only clean victims
+  // without clients can bypass without one. No slot means serialized fallback.
+  // Timing (TimingL2RequestHead): the early-acquire plan, from registered inputs.
   // It is made only on a fresh directory result, and an MSHR waiting for its directory result is never scheduled or
   // allocated in that cycle (its plan is pending, so it has nothing to schedule), so new_request is request and new_meta
   // is the directory result here. Reading them directly keeps hold_claim -- and the scheduler's Grant-hold registers --
   // off the allocation path (request ListBuffer -> repeat compare -> new_request / new_meta muxes). Placed after the plan
-  // block, so it wins over its early_acq / ea_hold resets as the nested version did.
-  if (params.holdSlots > 0 && params.micro.requestHeadCache) {
+  // block, so it wins over its early_acq / ea_hold resets.
+  if (params.holdSlots > 0) {
     assert (!(io.directory.valid && io.allocate.valid), "MSHR: a directory result never meets an allocation")
     val d = io.directory.bits
     when (io.directory.valid && request.prio(0) && !request.control.flush && !request.control.invalidate &&
@@ -777,7 +762,7 @@ class MSHR(params: InclusiveCacheParameters) extends Module
   }
 
   // L2ResponseBypass: last connects, after the plan block (which clears s_execute for a fresh A plan) and the
-  // requestHeadCache block. FastHit sends the D of a fresh plan in its directory-result cycle; FillForward forwards a
+  // early-acquire block. FastHit sends the D of a fresh plan in its directory-result cycle; FillForward forwards a
   // miss's GrantData as it arrives (fwd_ok needs a miss, FastHit a hit: never both for one plan).
   when (io.fast_taken) { s_execute := true.B; s_retire := false.B }
   when (io.fwd_taken)  { s_execute := true.B; s_retire := false.B }

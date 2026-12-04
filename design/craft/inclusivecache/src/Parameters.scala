@@ -154,13 +154,6 @@ case class InclusiveCacheMicroParameters(
   innerBuf:   InclusiveCachePortParameters = InclusiveCachePortParameters.fullC, // or none
   outerBuf:   InclusiveCachePortParameters = InclusiveCachePortParameters.full,   // or flowAE
   earlyAcquire: Option[L2EarlyAcquireParams] = None,
-  // Timing: the scheduler's request ListBuffer keeps a copy of every queue's head entry, so the MSHR refill peek
-  // (requests.io.data) is one read indexed by the scheduled MSHR instead of data(head(index)) (ListBuffer.headCache)
-  requestHeadCache: Boolean = false,
-  // Timing: on top of requestHeadCache, the request buffer is a ListBufferFastPop (one-hot pop / push selects, a copy of
-  // each entry's successor), each MSHR's refill is preselected from the queue heads, and no new request bypasses the
-  // queues into its reloading MSHR (it waits a cycle)
-  requestFastPop: Boolean = false,
   // L2HintDuelRRIP: SRRIP replacement with set-dueled Hint insertion (None: the LFSR victim)
   rrip: Option[L2RripParams] = None,
   // L2ResponseBypass: fastHit -- a clean A-channel hit's D goes to SourceD in the directory-result cycle; fillForward --
@@ -168,19 +161,11 @@ case class InclusiveCacheMicroParameters(
   fastHit:     Boolean = false,
   fillForward: Boolean = false,
   // L2PageAhead: L2-internal page-bounded tagged next-N-line prefetcher (None: no prefetcher, the parent's hardware)
-  pageAhead:   Option[L2PageAheadParams] = None,
-  // Timing: the scheduler's MSHR round-robin grant computed in separate instances per consumer group (MSHR schedule
-  // ready, MSHR allocation, SourceD request), the FastHit D select on "any MSHR requests D", and the FastHit hit check
-  // per directory way (SchedulerGrant, Directory.fastOk)
-  schedSelCopy: Boolean = false,
-  // Timing: SourceC reads a dirty victim's first beat a cycle after accepting the request, from its request register
-  // (no scheduler term in its BankedStore request or SourceD eviction hazard check)
-  sourceCReg:   Boolean = false)
+  pageAhead:   Option[L2PageAheadParams] = None)
 {
   require (writeBytes > 0 && isPow2(writeBytes))
   require (memCycles > 0)
   require (portFactor >= 2) // for inner RMW and concurrent outer Relase + Grant
-  require (!requestFastPop || requestHeadCache, "requestFastPop builds on requestHeadCache")
 }
 
 case class InclusiveCacheControlParameters(

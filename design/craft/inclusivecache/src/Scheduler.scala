@@ -116,11 +116,10 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   val directory = Module(new Directory(params))
   val bankedStore = Module(new BankedStore(params))
   val requestsParams = ListBufferParameters(new QueuedRequest(params), 3*params.mshrs, params.secondary, false,
-    headCache = params.micro.requestHeadCache, fastPop = params.micro.requestFastPop)
-  val requests = Module(if (params.micro.requestFastPop) new ListBufferFastPop(requestsParams) else new ListBuffer(requestsParams))
+    headCache = true, fastPop = true)
+  val requests = Module(new ListBufferFastPop(requestsParams))
   // TimingL2FastPop: no new request bypasses the request queues into its reloading MSHR (it waits a cycle instead),
   // and each MSHR's refill is preselected from the queue heads (below)
-  val fastPop = params.micro.requestFastPop
   val mshrs = Seq.fill(params.mshrs) { Module(new MSHR(params)) }
   val abc_mshrs = mshrs.init.init
   val bc_mshr = mshrs.init.last
@@ -224,13 +223,12 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   // When an MSHR wins the schedule, it has lowest priority next time
   when (mshr_request.orR) { robin_filter := ~rightOR(mshr_selectOH) }
 
-  // TimingL2SelCopy (schedSelCopy): the same round-robin grant from separate SchedulerGrant instances for the MSHRs'
+  // TimingL2SelCopy: the same round-robin grant from separate SchedulerGrant instances for the MSHRs'
   // schedule-ready strobes, their allocation strobes and the SourceD request. Hierarchy is kept, so synthesis cannot
   // merge them back into the one select whose fanout (every consumer below, ~300 loads per bit) it buffered as a long
   // chain in front of the MSHR state registers (request_set -> stall compare -> select -> ~30 buffers -> s_retire).
   // Every other consumer keeps mshr_selectOH.
-  val selCopy = params.micro.schedSelCopy
-  def grantCopy(name: String): UInt = if (!selCopy) mshr_selectOH else {
+  def grantCopy(name: String): UInt = {
     val g = Module(new SchedulerGrant(params.mshrs))
     g.suggestName(name)
     g.io.request := mshr_request
@@ -240,18 +238,16 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   val selRdy   = grantCopy("selRdy_g")
   val selAlloc = grantCopy("selAlloc_g")
   val selD     = grantCopy("selD_g")
-  if (selCopy) {
-    assert(selRdy === mshr_selectOH && selAlloc === mshr_selectOH && selD === mshr_selectOH,
-      "TimingL2SelCopy: a grant copy differs from mshr_selectOH")
-  }
-  // The SourceD request, from its own grant copy (schedule.d itself without TimingL2SelCopy)
-  val scheduleD = if (selCopy) Mux1H(selD, mshrs.map(_.io.schedule.bits.d)) else schedule.d
+  assert(selRdy === mshr_selectOH && selAlloc === mshr_selectOH && selD === mshr_selectOH,
+    "TimingL2SelCopy: a grant copy differs from mshr_selectOH")
+  // The SourceD request, from its own grant copy
+  val scheduleD = Mux1H(selD, mshrs.map(_.io.schedule.bits.d))
 
   // Fill in which MSHR sends the request
   schedule.a.bits.source := mshr_select
   schedule.c.bits.source := Mux(schedule.c.bits.opcode(1), mshr_select, 0.U) // only set for Release[Data] not ProbeAck[Data]
   schedule.d.bits.sink   := mshr_select
-  if (selCopy) { scheduleD.bits.sink := OHToUInt(selD) }
+  scheduleD.bits.sink := OHToUInt(selD)
 
   sourceA.io.req.valid := schedule.a.valid
   sourceB.io.req.valid := schedule.b.valid
@@ -380,7 +376,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   // TimingL2FastPop: each MSHR's refill -- the head of its highest-priority non-empty queue -- and that refill's tag
   // compare, from the ListBuffer's head and valid registers only (ahead of, and independent of, the MSHR arbiter).
   // lb_data is requests.io.data (the head of the popped queue) as a one-hot select of the scheduled MSHR's refill.
-  val lb_refill = if (!fastPop) None else Some(VecInit((0 until params.mshrs).map { i =>
+  val lb_refill = Some(VecInit((0 until params.mshrs).map { i =>
     Mux1H(Seq.tabulate(3)(k => prio_requests(k * params.mshrs + i)), Seq.tabulate(3)(k => requests.io.heads.get(k * params.mshrs + i)))
   }))
   val lb_refill_tag_mismatch = lb_refill.map(r => VecInit((r zip mshrs).map { case (d, m) => d.tag =/= m.io.status.bits.tag }).asUInt)
@@ -395,7 +391,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   val bypassMatches = (mshr_selectOH & lowerMatches1).orR &&
                       Mux(c_pop || request.bits.prio(2), !c_pop, Mux(b_pop || request.bits.prio(1), !b_pop, !a_pop))
   val may_pop = a_pop || b_pop || c_pop
-  val bypass = if (fastPop) false.B else request.valid && queue && bypassMatches
+  val bypass = false.B
   val will_reload = schedule.reload && (may_pop || bypass)
   val will_pop = schedule.reload && may_pop && !bypass
 
@@ -413,21 +409,15 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     val bypassMatches = lowerMatches1(i) &&
                         Mux(c_pop || request.bits.prio(2), !c_pop, Mux(b_pop || request.bits.prio(1), !b_pop, !a_pop))
     val may_pop = a_pop || b_pop || c_pop
-    val bypass = if (fastPop) false.B else request.valid && queue && bypassMatches
+    val bypass = false.B
     val will_reload = m.io.schedule.bits.reload && (may_pop || bypass)
-    if (fastPop) {
-      // A valid MSHR only reloads (its preselected refill); a free one only allocates the new request (below), so the
-      // allocation bits select on the MSHR's valid register, and the plan's repeat strobe carries no allocation term
-      val tag_match = !lb_refill_tag_mismatch.get(i)
-      m.io.allocate.bits.viewAsSupertype(chiselTypeOf(requests.io.data)) := Mux(m.io.status.valid, lb_refill.get(i), WireInit(new QueuedRequest(params), init = request.bits))
-      m.io.allocate.bits.set := Mux(m.io.status.valid, m.io.status.bits.set, request.bits.set)
-      m.io.allocate.bits.repeat := m.io.status.valid && tag_match
-      m.io.allocate_repeat.get := sel && will_reload && tag_match
-    } else {
-      m.io.allocate.bits.viewAsSupertype(chiselTypeOf(requests.io.data)) := Mux(bypass, WireInit(new QueuedRequest(params), init = request.bits), requests.io.data)
-      m.io.allocate.bits.set := m.io.status.bits.set
-      m.io.allocate.bits.repeat := m.io.allocate.bits.tag === m.io.status.bits.tag
-    }
+    // A valid MSHR only reloads (its preselected refill); a free one only allocates the new request (below), so the
+    // allocation bits select on the MSHR's valid register, and the plan's repeat strobe carries no allocation term
+    val tag_match = !lb_refill_tag_mismatch.get(i)
+    m.io.allocate.bits.viewAsSupertype(chiselTypeOf(requests.io.data)) := Mux(m.io.status.valid, lb_refill.get(i), WireInit(new QueuedRequest(params), init = request.bits))
+    m.io.allocate.bits.set := Mux(m.io.status.valid, m.io.status.bits.set, request.bits.set)
+    m.io.allocate.bits.repeat := m.io.status.valid && tag_match
+    m.io.allocate_repeat.get := sel && will_reload && tag_match
     m.io.allocate.valid := sel && will_reload
   }
 
@@ -440,8 +430,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   val lb_tag_mismatch = lb_refill_tag_mismatch.map(v => (v & mshr_selectOH).orR).getOrElse(scheduleTag =/= requests.io.data.tag)
   val mshr_uses_directory_assuming_no_bypass = schedule.reload && may_pop && lb_tag_mismatch
   val mshr_uses_directory_for_lb = will_pop && lb_tag_mismatch
-  val mshr_uses_directory = if (fastPop) will_reload && lb_tag_mismatch
-                            else will_reload && scheduleTag =/= Mux(bypass, request.bits.tag, requests.io.data.tag)
+  val mshr_uses_directory = will_reload && lb_tag_mismatch
 
   // Is there an MSHR free for this request?
   val mshr_validOH = Cat(mshrs.map(_.io.status.valid).reverse)
@@ -456,7 +445,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   // TimingL2FastPop: a request that would bypass the queues into its reloading MSHR is not taken this cycle (no push
   // either); next cycle that MSHR is free (fresh allocation) or busy with its refill (the request queues or blocks)
   request.ready := request_alloc_cases ||
-                   (queue && (if (fastPop) !bypassQueue && requests.io.push.ready else bypassQueue || requests.io.push.ready))
+                   (queue && !bypassQueue && requests.io.push.ready)
   val alloc_uses_directory = request.valid && request_alloc_cases
 
   // When a request goes through, it will need to hit the Directory
@@ -480,29 +469,18 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   (mshr_insertOH.asBools zip mshrs) map { case (s, m) =>
     when (request.valid && alloc && s && !mshr_uses_directory_assuming_no_bypass) {
       m.io.allocate.valid := true.B
-      if (!fastPop) { // TimingL2FastPop: a free MSHR's allocation bits are already the request (status.valid select)
-        m.io.allocate.bits.viewAsSupertype(chiselTypeOf(request.bits)) := request.bits
-        m.io.allocate.bits.repeat := false.B
-      }
+      // TimingL2FastPop: a free MSHR's allocation bits are already the request (status.valid select)
     }
   }
 
   when (request.valid && nestB && !bc_mshr.io.status.valid && !c_mshr.io.status.valid && !mshr_uses_directory_assuming_no_bypass) {
     bc_mshr.io.allocate.valid := true.B
-    if (!fastPop) {
-      bc_mshr.io.allocate.bits.viewAsSupertype(chiselTypeOf(request.bits)) := request.bits
-      bc_mshr.io.allocate.bits.repeat := false.B
-    }
     assert (!request.bits.prio(0))
   }
   bc_mshr.io.allocate.bits.prio(0) := false.B
 
   when (request.valid && nestC && !c_mshr.io.status.valid && !mshr_uses_directory_assuming_no_bypass) {
     c_mshr.io.allocate.valid := true.B
-    if (!fastPop) {
-      c_mshr.io.allocate.bits.viewAsSupertype(chiselTypeOf(request.bits)) := request.bits
-      c_mshr.io.allocate.bits.repeat := false.B
-    }
     assert (!request.bits.prio(0))
     assert (!request.bits.prio(1))
   }
@@ -555,7 +533,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
     // TimingL2SelCopy: the request bits / fast slot select on anyD (an MSHR requests D: the registered d valids, no
     // grant). fh_fire needs !anyD and scheduleD.valid implies anyD, so they differ only when no request is presented
     // (anyD with the grant elsewhere); s1's bypass result in such an idle cycle is never used.
-    val dSel = if (selCopy) anyD else scheduleD.valid
+    val dSel = anyD
     sourceD.io.req.valid     := scheduleD.valid || fh_fire
     sourceD.io.req.bits      := Mux(dSel, scheduleD.bits, fh_d)  // fh_quiet excludes scheduleD.valid
     sourceD.io.req_fast_slot := !dSel
@@ -623,8 +601,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   // TimingL2FastPop: no bypass, so the refill is lb_data and its tag check is the per-MSHR lb_refill_tag_mismatch,
   // compared from the queue-head and status registers ahead of the arbiter (the same value as comparing the two
   // Mux1H-selected tags behind it, which put a 20-bit compare after mshr_selectOH on the tracker / SRRIP repeat paths)
-  val pfUse_repeat = if (fastPop) will_reload && !lb_tag_mismatch
-                     else will_reload && scheduleTag === Mux(bypass, request.bits.tag, lb_data.tag)
+  val pfUse_repeat = will_reload && !lb_tag_mismatch
   val scheduleWay = Mux1H(mshr_selectOH, mshrs.map(_.io.status.bits.way))
   pfUse.io.repeat.valid := pfUse_repeat && pfUseIsDemand(pfUse_reload_req) && pfUse_selAbc
   pfUse.io.repeat.bits  := pfUseAccess(pfUse_reload_req, scheduleWay)
@@ -669,7 +646,7 @@ class InclusiveCacheBankScheduler(params: InclusiveCacheParameters) extends Modu
   // TimingL2FastPop: the use counts come late (mshr_selectOH -> the scheduled MSHR's tracker row -> use bit), so each
   // counter takes ctr, ctr + 1 or ctr + 2 formed from its register in separate incrementer instances (one shared adder
   // behind the select was the 64-bit add after the count): the same value in the same cycle
-  def lateAdd(ctr: UInt, inc: UInt): UInt = if (!fastPop) ctr + inc else {
+  def lateAdd(ctr: UInt, inc: UInt): UInt = {
     val sums = (1 until (1 << inc.getWidth)).map { k =>
       val m = Module(new SchedulerCounterInc(ctr.getWidth, k))
       m.io.in := ctr

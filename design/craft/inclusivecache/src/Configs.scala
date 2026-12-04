@@ -47,14 +47,10 @@ case class InclusiveCacheParams(
   bufOuterInterior: InclusiveCachePortParameters = InclusiveCachePortParameters.full,
   bufOuterExterior: InclusiveCachePortParameters = InclusiveCachePortParameters.none,
   earlyAcquire: Option[L2EarlyAcquireParams] = None,
-  requestHeadCache: Boolean = false, // timing: per-queue head copy in the scheduler's request ListBuffer
-  requestFastPop: Boolean = false,   // timing: one-hot request ListBuffer pops, preselected MSHR refills, no bypass
   rrip: Option[L2RripParams] = None, // L2HintDuelRRIP: SRRIP replacement, set-dueled Hint insertion
   fastHit: Boolean = false,           // L2ResponseBypass: clean-hit D from the directory-result cycle
   fillForward: Boolean = false,       // L2ResponseBypass: refill beats forwarded to the inner D
-  pageAhead: Option[L2PageAheadParams] = None, // L2PageAhead: L2-internal page-bounded tagged next-N-line prefetcher
-  schedSelCopy: Boolean = false,      // timing: per-consumer copies of the scheduler's MSHR grant; FastHit check per way
-  sourceCReg: Boolean = false)        // timing: SourceC's first dirty-victim read from its request register (+1 cycle)
+  pageAhead: Option[L2PageAheadParams] = None) // L2PageAhead: L2-internal page-bounded tagged next-N-line prefetcher
 
 case object InclusiveCacheKey extends Field[InclusiveCacheParams]
 
@@ -100,14 +96,10 @@ class WithInclusiveCache(
     val bufOuterInterior = icp.bufOuterInterior
     val bufOuterExterior = icp.bufOuterExterior
     val earlyAcquire = icp.earlyAcquire
-    val requestHeadCache = icp.requestHeadCache
-    val requestFastPop = icp.requestFastPop
     val rrip = icp.rrip
     val fastHit = icp.fastHit
     val fillForward = icp.fillForward
     val pageAhead = icp.pageAhead
-    val schedSelCopy = icp.schedSelCopy
-    val sourceCReg = icp.sourceCReg
 
     val l2Ctrl = ctrlAddr.map { addr =>
       InclusiveCacheControlParameters(
@@ -130,14 +122,10 @@ class WithInclusiveCache(
         innerBuf = bufInnerInterior,
         outerBuf = bufOuterInterior,
         earlyAcquire = earlyAcquire,
-        requestHeadCache = requestHeadCache,
-        requestFastPop = requestFastPop,
         rrip = rrip,
         fastHit = fastHit,
         fillForward = fillForward,
-        pageAhead = pageAhead,
-        schedSelCopy = schedSelCopy,
-        sourceCReg = sourceCReg),
+        pageAhead = pageAhead),
       l2Ctrl))
 
     // Expose L2 performance counters at the CoherenceManagerWrapper level

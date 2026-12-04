@@ -70,13 +70,12 @@ class SourceC(params: InclusiveCacheParameters) extends Module
   val last = if (params.cache.blockBytes == params.outer.manager.beatBytes) true.B else (beat === ~(0.U(params.outerBeatBits.W)))
   val req_r = RegEnable(io.req.bits, !busy && io.req.valid)
   val req  = Mux(!busy, io.req.bits, req_r)
-  // TimingL2SourceCReg (sourceCReg): a dirty request is only accepted in its request cycle (busy, req_r); its first
-  // BankedStore read and the SourceD eviction hazard check start the cycle after, from req_r. The scheduler's MSHR
-  // select then no longer reaches the BankedStore arbitration (SourceC outranks SinkD's refill writes there) or
-  // SourceD's compare. Each dirty eviction (ReleaseData / ProbeAckData) leaves one cycle later; clean ones are unchanged.
-  val regFirst = params.micro.sourceCReg
-  val want_data = if (regFirst) busy else busy || (io.req.valid && room && io.req.bits.dirty)
-  val adr_req = if (regFirst) req_r else req
+  // TimingL2SourceCReg: a dirty request is only accepted in its request cycle (busy, req_r); its first
+  // BankedStore read and the SourceD eviction hazard check start the cycle after, from req_r, so the scheduler's MSHR
+  // select does not reach the BankedStore arbitration (SourceC outranks SinkD's refill writes there) or
+  // SourceD's compare.
+  val want_data = busy
+  val adr_req = req_r
 
   io.req.ready := !busy && room
 
@@ -102,8 +101,7 @@ class SourceC(params: InclusiveCacheParameters) extends Module
     }
   }
 
-  val s2_latch = if (regFirst) Mux(busy, io.bs_adr.fire, io.req.fire && !io.req.bits.dirty)
-                 else Mux(want_data, io.bs_adr.fire, io.req.fire)
+  val s2_latch = Mux(busy, io.bs_adr.fire, io.req.fire && !io.req.bits.dirty)
   val s2_valid = RegNext(s2_latch)
   val s2_req = RegEnable(req, s2_latch)
   val s2_beat = RegEnable(beat, s2_latch)
